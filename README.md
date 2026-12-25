@@ -59,9 +59,23 @@ With the option on, light rises slowly, seals don't pulse, and the camera doesn'
 
 **On a server that still has 0.0.1, flashes can be full, even if you chose reduced flashes at home.** The server's version is the one that runs there, so your own update doesn't help. If flashing light is a risk for you, don't play on a server before it has 0.0.2.
 
-Use the same Marrow version as the server, best 0.3.9 for everyone. With different versions you usually can't join.
+Best with the same Marrow version for everyone. If they differ, the server must not be newer than its players: a newer server refuses older games.
 
 **Update the server and all players to Arcana 0.0.2, the server first.** The fix only protects players when the server has it too.
+
+**For server owners:** Ask your players to update Marrow first: a newer server refuses older games. Then stop the server and open a terminal in its folder.
+
+**Marrow 0.3.11 or newer on the server:** run `marrow update arcana --apply`. It puts the new file into `mods` and prints a `-Dmarrow.clot=` line. Start the server with that line. If you also load mods that Marrow didn't install, add their files to it.
+
+**Marrow 0.3.7 to 0.3.10 on the server:**
+
+- **Arcana is your only mod:** run `marrow play arcana --instance .`, and name `mods/arcana.clot` in `-Dmarrow.clot`.
+- **You have other mods:** run `marrow update arcana --apply`, then `marrow play arcana --instance arcana-0.0.2`. In `-Dmarrow.clot`, replace the path of the old Arcana file with `arcana-0.0.2/mods/arcana.clot`. Leave the paths of the other mods as they are.
+- `marrow update` alone is not enough here: the server goes on loading the old file.
+
+**Check before you start the server:** run `marrow inspect` on the Arcana file named in `-Dmarrow.clot`, for example `marrow inspect mods/arcana.clot`. 0.0.2 shows `required_pack_hash: 0xaa8ce70acb9e43ca`, 0.0.1 shows `0x30355d34d71eafe3`.
+
+**All mods fused into one file?** These steps don't cover that. Fuse the file again with Arcana 0.0.2.
 
 Arcana belongs on the server and on each player's game. The server decides what a spell does, and others see your seal while you draw it. On a server without Arcana your spells are only light: they hurt nobody and break nothing, and a short line tells you so.
 
@@ -72,6 +86,7 @@ Arcana belongs on the server and on each player's game. The server decides what 
 - An early version. It works in singleplayer and on dedicated servers. It has not been tested yet with several players at once.
 - Tested in the game only on Windows.
 - It needs Marrow 0.3.7 or newer. A pack that is still on an older Marrow has to be switched to a newer one first.
+- If you let go of a spell in the same moment you change dimension, it can go off in the dimension you arrive in. Dawnfall then digs its crater there. Until this is fixed, wait until your spell has gone off before you step into a portal, and don't go through one with a finished seal.
 - On a server, Blink can leave a `moved too quickly` line in the log. You still arrive where you aimed.
 
 ## Build and test
