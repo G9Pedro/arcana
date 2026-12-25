@@ -1,0 +1,84 @@
+namespace arcana
+
+test "the cells of the floor go around the middle, each once" {
+    for n in 0u64..FLOOR_CELLS {
+        let (x, z) = floor_cell(n)
+        assert x <= FLOOR && x >= -FLOOR && z <= FLOOR && z >= -FLOOR && floor_index(x, z) == n
+    }
+}
+
+test "a turn made of sides turns the sides there" {
+    let d: [f32; 3] = unit([0.3f32, -0.8f32, 0.5f32])
+    let x: [f32; 3] = unit(cross(d, [0.0f32, 0.0f32, 1.0f32]))
+    let q: [f32; 4] = turn_of_sides(x, d, cross(x, d))
+    let far_off: f32 = std.f32.abs(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64] - 1.0f32)
+    assert far_off < 1.0e-4f32
+    // The middle column of the matrix is where up goes.
+    let up: [f32; 3] = [2.0f32 * (q[0u64] * q[1u64] - q[3u64] * q[2u64]), 1.0f32 - 2.0f32 * (q[0u64] * q[0u64] + q[2u64] * q[2u64]), 2.0f32 * (q[1u64] * q[2u64] + q[3u64] * q[0u64])]
+    assert far([up[0u64], up[1u64]], [d[0u64], d[1u64]]) < 1.0e-3f32 && std.f32.abs(up[2u64] - d[2u64]) < 1.0e-3f32
+}
+
+test "every spell is built out of whole pieces that fit in a frame, also with nothing known of the floor" {
+    for spell in SPELLS {
+        for stage in 1u32..5u32 {
+            for folded in [false, true] {
+                let c: Cast = some_cast(spell, folded, stage)
+                let end: f32 = c.last + linger(spell, folded)
+                let most: u64 = 0u64
+                while c.t < end {
+                    let out: Vec<Piece> = Vec.new<Piece>()
+                    build_cast(mut out, c, 0.5f32)
+                    most = std.num.max<u64>(most, out.len())
+                    for p in out {
+                        assert std.f32.is_finite(p_size(p)) && std.f64.is_finite(p.at[0u64] + p.at[1u64] + p.at[2u64])
+                        assert p.size[0u64] >= 0.0f32 && p.size[1u64] >= 0.0f32 && p.size[2u64] >= 0.0f32
+                    }
+                    if c.t > 0.3f32 && c.spots.len() == 0u64 { c.spots.push(Spot { at: [1.0, 65.0, 8.0], t: c.t }) }
+                    c.t += 0.05f32
+                }
+                assert most > 0u64
+                assert most <= PIECES_MAX
+            }
+        }
+    }
+}
+
+test "what stands on the floor goes up and down with it" {
+    let c: Cast = some_cast(.Quiet, true, 3u32)
+    c.foot = [0.5, 64.0, 0.5]
+    // One side of the floor is a block higher.
+    for n in 0u64..FLOOR_CELLS {
+        let (x, _) = floor_cell(n)
+        c.floor.push(if x > 0i32 { 1.0f32 } else { 0.0f32 })
+    }
+    c.t = 1.0f32
+    let out: Vec<Piece> = Vec.new<Piece>()
+    build_cast(mut out, c, 1.0f32)
+    let high: u32 = 0u32
+    for p in out {
+        let want: f64 = if p.at[0u64] >= 1.0 { 65.0 } else { 64.0 }
+        // Its top; downwards it may reach to the lower floor beside it.
+        let top: f64 = p.at[1u64] + (if p.kind == .Block { 0.5f32 * p.size[1u64] } else { 0.0f32 }).to_f64()
+        assert std.f64.abs(top - want) < 0.2
+        if want == 65.0 { high += 1u32 }
+    }
+    assert high > 20u32
+}
+
+test "a spell that is cut off gets small as a whole" {
+    let c: Cast = some_cast(.Storm, true, 3u32)
+    c.t = 1.0f32
+    let whole_one: Vec<Piece> = Vec.new<Piece>()
+    build_cast(mut whole_one, c, 1.0f32)
+    c.cut = CUT * 0.5f32
+    let half: Vec<Piece> = Vec.new<Piece>()
+    build_cast(mut half, c, 1.0f32)
+    assert half.len() == whole_one.len()
+    for i in 0u64..half.len() { assert std.f32.abs(half[i].size[1u64] - 0.5f32 * whole_one[i].size[1u64]) < 1.0e-4f32 }
+}
+
+test "the ground that flies has the colors of the ground" {
+    assert soil_of(std.bytes.of_str("minecraft:grass_block[snowy=false]").view_of()) == SOIL
+    assert soil_of(std.bytes.of_str("minecraft:red_sand").view_of()) != soil_of(std.bytes.of_str("minecraft:sand").view_of())
+    assert soil_of(std.bytes.of_str("minecraft:stone").view_of()) == soil_of(std.bytes.of_str("").view_of())
+}

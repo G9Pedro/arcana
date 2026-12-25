@@ -1,0 +1,313 @@
+namespace arcana
+
+// Which rune a drawing is.
+//
+// The drawing and a perfect rune are both cut into the same number of points. Read as complex
+// numbers, their normalized product `|<drawn, rune>|` is `1` exactly when one is a turned, moved
+// and scaled copy of the other (full Procrustes analysis), and the product itself holds the turn
+// and the scale. So one sum tells how good the drawing is and where each of its points belongs.
+
+/// Points that a drawing is cut into.
+pub const POINTS: u64 = 48u64
+
+/// A drawing this close to its rune is the work of a true hand.
+pub const TRUE_HAND: f32 = 0.10f32
+
+/// A drawing this far from a rune still works, but weakly.
+pub const CLEAN: f32 = 0.17f32
+
+/// A drawing further than this from every rune fizzles.
+pub const LOOSE: f32 = 0.30f32
+
+/// What a rune does.
+@derive(Copy, Eq)
+pub enum Spell {
+    /// A line: a lance of light.
+    Lance,
+    /// A spiral: a hole that takes the light.
+    Quiet,
+    /// A circle: a shell of gold plates.
+    Ward,
+    /// A triangle: a wave of fire.
+    Cinder,
+    /// A wedge: a leap.
+    Sky,
+    /// A Z: lightning.
+    Storm,
+    /// A star: a sun that falls.
+    Dawn,
+}
+
+/// Every spell.
+pub const SPELLS: [Spell; 7] = [.Lance, .Quiet, .Ward, .Cinder, .Sky, .Storm, .Dawn]
+
+/// A drawing that was read.
+pub struct Match {
+    /// The rune that it is most like.
+    pub spell: Spell
+    /// How unlike they are: `0` is perfect.
+    pub miss: f32
+    /// The points of the drawing that belong to the rune.
+    pub drawn: Vec<[f32; 2]>
+    /// Where they belong.
+    pub ideal: Vec<[f32; 2]>
+}
+
+priv fn far(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let x: f32 = b[0u64] - a[0u64]
+    let y: f32 = b[1u64] - a[1u64]
+    std.f32.sqrt(x * x + y * y)
+}
+
+/// Length of a drawn line.
+pub fn length(line: [[f32; 2]]) -> f32 {
+    let sum: f32 = 0.0f32
+    for i in 1u64..line.len() {
+        sum += far(line[i - 1u64], line[i])
+    }
+    sum
+}
+
+/// Cuts a drawn line into `POINTS` points that are equally far apart.
+pub fn cut(line: [[f32; 2]]) -> Vec<[f32; 2]> {
+    cut_into(line, POINTS)
+}
+
+priv fn cut_into(line: [[f32; 2]], count: u64) -> Vec<[f32; 2]> {
+    let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(count)
+    if line.len() == 0u64 {
+        return out
+    }
+    let gap: f32 = length(line) / (count - 1u64).to_f32()
+    let at: u64 = 1u64
+    let done: f32 = 0.0f32
+    for k in 0u64..count {
+        let want: f32 = gap * k.to_f32()
+        while at + 1u64 < line.len() && done + far(line[at - 1u64], line[at]) < want {
+            done += far(line[at - 1u64], line[at])
+            at += 1u64
+        }
+        if at >= line.len() {
+            out.push(line[line.len() - 1u64])
+        } else {
+            let a: [f32; 2] = line[at - 1u64]
+            let b: [f32; 2] = line[at]
+            let t: f32 = math.clamp01((want - done) / std.f32.max(far(a, b), 1.0e-6f32))
+            out.push([math.lerp(a[0u64], b[0u64], t), math.lerp(a[1u64], b[1u64], t)])
+        }
+    }
+    out
+}
+
+/// The corners of the perfect rune of a spell, about one block in radius.
+pub fn outline(spell: Spell) -> Vec<[f32; 2]> {
+    let out: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    match spell {
+        .Lance => {
+            out.push([0.0f32, -1.0f32])
+            out.push([0.0f32, 1.0f32])
+        }
+        .Ward => {
+            for i in 0u64..65u64 {
+                let a: f32 = TAU * i.to_f32() / 64.0f32
+                out.push([std.f32.sin(a), std.f32.cos(a)])
+            }
+        }
+        .Quiet => {
+            for i in 0u64..97u64 {
+                let t: f32 = i.to_f32() / 96.0f32
+                let a: f32 = TAU * 2.0f32 * t
+                let r: f32 = 1.0f32 - 0.85f32 * t
+                out.push([r * std.f32.sin(a), r * std.f32.cos(a)])
+            }
+        }
+        .Cinder => {
+            for i in 0u64..4u64 {
+                let a: f32 = TAU * i.to_f32() / 3.0f32
+                out.push([std.f32.sin(a), std.f32.cos(a)])
+            }
+        }
+        .Sky => {
+            out.push([-0.75f32, -0.8f32])
+            out.push([0.0f32, 0.9f32])
+            out.push([0.75f32, -0.8f32])
+        }
+        .Storm => {
+            out.push([-0.7f32, 0.9f32])
+            out.push([0.7f32, 0.9f32])
+            out.push([-0.7f32, -0.9f32])
+            out.push([0.7f32, -0.9f32])
+        }
+        .Dawn => {
+            for i in 0u64..6u64 {
+                let a: f32 = TAU * 2.0f32 * i.to_f32() / 5.0f32
+                out.push([std.f32.sin(a), std.f32.cos(a)])
+            }
+        }
+    }
+    out
+}
+
+/// Whether a rune ends where it began, so that it may be begun anywhere.
+priv fn closed(spell: Spell) -> bool {
+    match spell {
+        .Ward => true,
+        .Cinder => true,
+        .Dawn => true,
+        .Lance => false,
+        .Quiet => false,
+        .Sky => false,
+        .Storm => false,
+    }
+}
+
+// What it costs to leave out all of a drawing. An open rune is a part of a closed one, so it must
+// not win by leaving out the rest.
+priv fn waste(spell: Spell) -> f32 {
+    if closed(spell) || spell == .Quiet { 0.09f32 } else { 0.24f32 }
+}
+
+priv struct Centered {
+    pub points: Vec<[f32; 2]>
+    pub mid: [f32; 2]
+    pub size: f32
+}
+
+priv fn center(points: [[f32; 2]]) -> Centered {
+    let n: f32 = std.f32.max(points.len().to_f32(), 1.0f32)
+    let mid: [f32; 2] = [0.0f32, 0.0f32]
+    for p in points {
+        mid[0u64] += p[0u64] / n
+        mid[1u64] += p[1u64] / n
+    }
+    let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(points.len())
+    let sq: f32 = 0.0f32
+    for p in points {
+        let q: [f32; 2] = [p[0u64] - mid[0u64], p[1u64] - mid[1u64]]
+        sq += q[0u64] * q[0u64] + q[1u64] * q[1u64]
+        out.push(q)
+    }
+    Centered { points: out, mid, size: std.f32.sqrt(sq) }
+}
+
+@derive(Copy)
+priv struct Fit {
+    pub miss: f32
+    pub re: f32
+    pub im: f32
+}
+
+// The best turn and scale from `rune`, begun at `start` and mirrored by `flip`, to `drawn`.
+priv fn fit(drawn: Centered, rune: Centered, start: u64, flip: f32) -> Fit {
+    let ring: u64 = POINTS - 1u64
+    let re: f32 = 0.0f32
+    let im: f32 = 0.0f32
+    for i in 0u64..POINTS {
+        let r: [f32; 2] = rune.points[if start == 0u64 { i } else { (i + start) % ring }]
+        let d: [f32; 2] = drawn.points[i]
+        let x: f32 = r[0u64] * flip
+        re += x * d[0u64] + r[1u64] * d[1u64]
+        im += x * d[1u64] - r[1u64] * d[0u64]
+    }
+    let like: f32 = std.f32.sqrt(re * re + im * im) / (drawn.size * rune.size)
+    Fit { miss: std.f32.sqrt(std.f32.max(1.0f32 - like * like, 0.0f32)), re, im }
+}
+
+// A hand often moves to where the rune starts with the ink on, and slips when it lets go.
+priv const LEAD_CUTS: u64 = 11u64
+priv const TAIL_CUTS: u64 = 4u64
+priv const CUT_STEP: f32 = 0.04f32
+
+/// Finds the rune that a drawing is most like, or `.None` when nothing was drawn. A lead-in and
+/// a slip at the end may be left out, but the more is left out, the less it is like the rune.
+pub fn read(line: [[f32; 2]]) -> Option<Match> {
+    if line.len() < 4u64 || length(line) < 0.5f32 {
+        return .None
+    }
+    let fine: Vec<[f32; 2]> = cut_into(line, 200u64)
+    let best: Option<Match> = .None
+    let least: f32 = 9.0f32
+    let runes: Vec<Centered> = Vec.with_capacity<Centered>(SPELLS.len())
+    for spell in SPELLS {
+        runes.push(center(cut(outline(spell))))
+    }
+    for lead in 0u64..LEAD_CUTS {
+        for tail in 0u64..TAIL_CUTS {
+            let off: f32 = CUT_STEP * (lead + tail).to_f32()
+            let from: u64 = (CUT_STEP * lead.to_f32() * 200.0f32).to_u64()
+            let to: u64 = 200u64 - (CUT_STEP * tail.to_f32() * 200.0f32).to_u64()
+            if read_all(fine.slice(from, to), runes, off) is .Some(m) {
+                let price: f32 = m.miss + waste(m.spell) * off
+                if price < least {
+                    least = price
+                    best = .Some(m.clone())
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn read_all(line: [[f32; 2]], runes: [Centered], off: f32) -> Option<Match> {
+    if length(line) < 0.5f32 {
+        return .None
+    }
+    let points: Vec<[f32; 2]> = cut(line)
+    let drawn: Centered = center(points)
+    if drawn.size < 1.0e-3f32 {
+        return .None
+    }
+    let best: Match = Match { spell: .Lance, miss: 9.0f32, drawn: Vec.new<[f32; 2]>(), ideal: Vec.new<[f32; 2]>() }
+    // The last point of a closed rune is its first one again.
+    let ring: u64 = POINTS - 1u64
+    let least: f32 = 9.0f32
+    let k_rune: u64 = 0u64
+    for spell in SPELLS {
+        let rune: Centered = runes[k_rune].clone()
+        k_rune += 1u64
+        let starts: u64 = if closed(spell) { ring } else { 1u64 }
+        let at: u64 = 0u64
+        let flip: f32 = 1.0f32
+        let top: Fit = fit(drawn, rune, 0u64, 1.0f32)
+        // Every third place first, then the ones beside the best.
+        for f in [1.0f32, -1.0f32] {
+            let start: u64 = 0u64
+            while start < starts {
+                let now: Fit = fit(drawn, rune, start, f)
+                if now.miss < top.miss - 1.0e-4f32 {
+                    top = now
+                    at = start
+                    flip = f
+                }
+                start += 3u64
+            }
+        }
+        if starts > 1u64 {
+            let mid: u64 = at
+            for near in [ring - 2u64, ring - 1u64, 1u64, 2u64] {
+                let start: u64 = (mid + near) % ring
+                let now: Fit = fit(drawn, rune, start, flip)
+                if now.miss < top.miss - 1.0e-4f32 {
+                    top = now
+                    at = start
+                }
+            }
+        }
+        let price: f32 = top.miss + waste(spell) * off
+        if price < least {
+            least = price
+            let k: f32 = 1.0f32 / (rune.size * rune.size)
+            let ideal: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(POINTS)
+            for i in 0u64..POINTS {
+                let r: [f32; 2] = rune.points[if at == 0u64 { i } else { (i + at) % ring }]
+                let x: f32 = r[0u64] * flip
+                ideal.push([
+                    drawn.mid[0u64] + (x * top.re - r[1u64] * top.im) * k,
+                    drawn.mid[1u64] + (x * top.im + r[1u64] * top.re) * k,
+                ])
+            }
+            best = Match { spell, miss: top.miss, drawn: points.clone(), ideal }
+        }
+    }
+    .Some(move best)
+}

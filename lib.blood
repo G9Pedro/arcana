@@ -1,0 +1,1734 @@
+namespace arcana
+
+// Arcana: hold R (or left Alt), draw a rune in the air with your eyes, rest, aim, let go.
+//
+//   a line      Lumen Lance   a beam of light                    sneaking: Prism
+//   a spiral    Quietfall     a hole that takes the light        sneaking: Undertow
+//   a circle    Inkward       a shell that keeps harm out        sneaking: Mend
+//   a triangle  Cindercrest   fire that runs over the ground     sneaking: Hearth
+//   a wedge     Skystep       a leap                             sneaking: Blink
+//   a Z         Stormcall     lightning                          sneaking: Static
+//   a star      Dawnfall      a sun that falls                   sneaking: Noon
+//
+// Let go at once for a small spell, or keep holding: rings close around the rune, and each one
+// that shuts makes it a greater spell. A tap of the key draws the last rune again.
+//
+// The client (`lib`) reads the key and the camera, draws at once and asks the server (`oath`). The
+// server (`keeper`) keeps the books, rules, does the deeds and tells everyone nearby (`word`).
+// Others see a seal while it is held, not only the spell that comes of it (`sign`).
+// `grow` says what the player may do, `deeds` what a spell does, `spells` and `skies` how it looks.
+
+/// How far in front of the eye a rune is drawn, in blocks.
+pub const ARM: f32 = 2.2f32
+
+/// A tap shorter than this draws the last rune again.
+pub const TAP: f32 = 0.20f32
+
+priv struct Live {
+    pub plane: Plane
+    pub drawing: bool
+    pub open_for: f32
+    pub empty_for: f32
+    pub line: Vec<[f32; 2]>
+    pub rest: f32
+    pub guess: Option<Match>
+    pub guessed: bool
+    pub runes: Vec<Rune>
+    /// The dimension of the last picture.
+    pub dim: i32
+    pub casts: Vec<Cast>
+    pub souls: Vec<Soul>
+    /// The seals that others hold.
+    pub others: Vec<Other>
+    /// What the server last heard of the seal here, and seconds since.
+    pub shown: Option<Sign>
+    pub shown_t: f32
+    pub count: u32
+    pub hum: f32
+    pub murmur: f32
+    pub was_down: bool
+    // The way a held rune looks: it follows the eye with some weight.
+    pub aim: [f32; 3]
+    pub out: f32
+    pub book: Book
+    pub last: Option<Spell>
+    pub streak: u32
+    // Seconds until a shard in the hand of someone who cannot draw yet hums again.
+    pub call: f32
+    pub feel: Feel
+    pub feel_age: f32
+    pub fete: Option<(Spell, u32)>
+    pub fete_t: f32
+    // The server: who we are there, whether it knows Arcana (or surely does not), our greeting, how
+    // often and when it was sent, and the number of the last cast.
+    pub me: u32
+    pub here: bool
+    pub alone: bool
+    pub session: u32
+    pub greets: u32
+    pub greet_in: f32
+    pub number: u32
+    pub hinted: bool
+    /// Seconds until a cast that no server answered counts as only light.
+    pub wonder: f32
+    // The clock at the last picture, and seconds since each spell was cast.
+    pub clock: u64
+    pub rested: [f32; 7]
+    // The outbox for `on_server_tick`, its last count of ticks, and seconds since that moved.
+    pub outbox: u64
+    // The setting "reduce flashes", whether it was looked up, and how much light there is while it is on.
+    pub calm: bool
+    pub looked: bool
+    pub lit: f32
+    pub notice: Notice
+    // The shapes and the skin of what is solid, and pictures since they were asked for.
+    pub tools: Tools
+    pub asked: u32
+    // What the mod says, in its color, and seconds since.
+    pub said: str
+    pub said_rgb: u32
+    pub said_t: f32
+    // The name of a rune that just rose, large.
+    pub title: str
+    pub title_rgb: u32
+    // The voice of the ink, its stream, how fast the pen moves and seconds of silence.
+    pub voice: Voice
+    pub stream: u32
+    pub pen: f32
+    pub hushed: f32
+    pub ticks: u32
+    pub still: f32
+}
+
+pub fn Live.new() -> Live {
+    Live {
+        plane: Plane.facing([0.0; 3], [0.0f32, 0.0f32, 1.0f32])
+        drawing: false
+        open_for: 0.0f32
+        empty_for: 0.0f32
+        line: Vec.new<[f32; 2]>()
+        rest: 0.0f32
+        guess: .None
+        guessed: false
+        runes: Vec.new<Rune>()
+        dim: 0i32
+        casts: Vec.new<Cast>()
+        souls: Vec.new<Soul>()
+        others: Vec.new<Other>()
+        shown: .None
+        shown_t: 0.0f32
+        count: 0u32
+        hum: 0.0f32
+        murmur: 0.0f32
+        was_down: false
+        aim: [0.0f32, 0.0f32, 1.0f32]
+        out: ARM
+        book: Book.empty()
+        last: .None
+        streak: 0u32
+        call: 0.0f32
+        feel: Feel.none()
+        feel_age: 9.0f32
+        fete: .None
+        fete_t: 0.0f32
+        me: 0u32
+        here: false
+        alone: false
+        session: 0u32
+        greets: 0u32
+        greet_in: 0.0f32
+        number: 0u32
+        hinted: false
+        wonder: 0.0f32
+        clock: 0u64
+        rested: [9.0f32; 7]
+        outbox: outbox_open()
+        calm: false
+        looked: false
+        lit: 0.0f32
+        notice: Notice {}
+        tools: Tools.none()
+        asked: 0u32
+        said: ""
+        said_rgb: 0u32
+        said_t: 99.0f32
+        title: ""
+        title_rgb: 0u32
+        voice: Voice {}
+        stream: 0u32
+        pen: 0.0f32
+        hushed: 0.0f32
+        ticks: 0u32
+        still: 0.0f32
+    }
+}
+
+@derive(Copy)
+priv struct Eye {
+    pub pos: [f64; 3]
+    pub dir: [f32; 3]
+    pub dim: i32
+}
+
+priv fn eye() -> Eye needs { marrow.Gpu } {
+    let c: marrow.CameraPose = marrow.Gpu.camera_pose()
+    Eye { pos: [c.x, c.y, c.z], dir: look_dir(c.yaw, c.pitch), dim: c.dim }
+}
+
+// The eye of the player who plays here. The camera is there too, but for a view from outside: then what stands around the
+// caster must not stand around the camera.
+priv fn head_of(e: Eye) -> [f64; 3] needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) is .Some((feet, _, _)) {
+        let head: [f64; 3] = [feet.x, feet.y + EYE, feet.z]
+        let d: [f32; 3] = between(head, e.pos)
+        if dot(d, d) > 2.5f32 { return head }
+    }
+    e.pos
+}
+
+priv fn face_normal(face: u8) -> [f32; 3] {
+    match face {
+        0u8 => [0.0f32, -1.0f32, 0.0f32],
+        1u8 => [0.0f32, 1.0f32, 0.0f32],
+        2u8 => [0.0f32, 0.0f32, -1.0f32],
+        3u8 => [0.0f32, 0.0f32, 1.0f32],
+        4u8 => [-1.0f32, 0.0f32, 0.0f32],
+        5u8 => [1.0f32, 0.0f32, 0.0f32],
+        _ => [0.0f32, 1.0f32, 0.0f32],
+    }
+}
+
+priv fn point(p: [f64; 3]) -> marrow.Vec3d {
+    marrow.Vec3d { x: p[0u64], y: p[1u64], z: p[2u64] }
+}
+
+priv fn ray(dim: i32, from: [f64; 3], dir: [f32; 3], far_to: f32) -> Option<marrow.BlockHit> needs { marrow.WorldRead } {
+    marrow.WorldRead.raycast(dim, point(from), marrow.Vec3d { x: dir[0u64].to_f64(), y: dir[1u64].to_f64(), z: dir[2u64].to_f64() }, far_to)
+}
+
+priv fn say(name: str, at: [f64; 3], dim: i32, volume: f32, pitch: f32) needs { Hand } {
+    Hand.sound(prim.id_hash_full(name), at, dim, volume, math.clamp_f32(pitch, 0.5f32, 2.0f32))
+}
+
+priv fn tell(text: str, rgb: u32) needs { Hand } {
+    Hand.tell(text, rgb)
+}
+
+/// How far a spell goes.
+pub fn reach_of(spell: Spell, folded: bool, stage: u32) -> f32 {
+    match spell {
+        .Lance => pick(stage, [40.0f32, 56.0f32, 80.0f32, 124.0f32]),
+        .Quiet => pick(stage, [14.0f32, 18.0f32, 30.0f32, 64.0f32]),
+        .Storm => pick(stage, [32.0f32, 42.0f32, 56.0f32, 84.0f32]),
+        .Dawn => pick(stage, [40.0f32, 60.0f32, 90.0f32, 140.0f32]),
+        .Sky => if folded { pick(stage, [9.0f32, 14.0f32, 21.0f32, 36.0f32]) } else { 8.0f32 },
+        .Ward => 8.0f32,
+        .Cinder => 8.0f32,
+    }
+}
+
+// Where the ground splits under a fire: some cracks that run away from the caster, each a row of places.
+priv fn fire_ground(e: Eye, seed: u32, stage: u32, folded: bool) -> Vec<([f64; 3], f32)> needs { marrow.WorldRead } {
+    let out: Vec<([f64; 3], f32)> = Vec.new<([f64; 3], f32)>()
+    let yaw: f32 = std.f32.atan2(e.dir[2u64], e.dir[0u64])
+    let reach: f32 = fire_reach(stage, folded)
+    let cracks: u32 = fire_cracks(stage, folded)
+    let wide: f32 = if folded { TAU } else { pick(stage, [0.80f32, 0.85f32, 1.05f32, 1.2f32]) }
+    let places: u32 = if folded { pick(stage, [5.0f32, 6.0f32, 8.0f32, 12.0f32]).to_u32() } else { pick(stage, [9.0f32, 11.0f32, 16.0f32, 18.0f32]).to_u32() }
+    for k in 0u32..cracks {
+        let way: f32 = yaw + wide * ((k.to_f32() + 0.5f32) / cracks.to_f32() - 0.5f32)
+        for i in 0u32..places {
+            let id: u32 = k * 32u32 + i
+            let d: f32 = 0.9f32 + (reach - 1.2f32) * i.to_f32() / (places - 1u32).to_f32()
+            // Each wanders by up to half a block, so close to the caster they turn more.
+            let a: f32 = way + (chance(seed, 600u32 + id) - 0.5f32) * std.f32.min(1.1f32 / d, 0.4f32)
+            let over: [f64; 3] = along([e.pos[0u64], e.pos[1u64] + (1.0f32 + 0.12f32 * d).to_f64(), e.pos[2u64]], [std.f32.cos(a), 0.0f32, std.f32.sin(a)], d)
+            let at: ([f64; 3], f32) = (over, -1.0f32)
+            if ray(e.dim, over, [0.0f32, -1.0f32, 0.0f32], 9.0f32 + 0.35f32 * d) is .Some(h) {
+                if h.face == 1u8 { at = ([h.hit_pos.x, ground_top(e.dim, h), h.hit_pos.z], d) }
+            }
+            out.push(at)
+        }
+    }
+    out
+}
+/// Places along the rim of a crater.
+pub const RIM: u32 = 32u32
+
+// The ground along the rim of the crater that a Dawnfall at `at` will make.
+priv fn rim_ground(at: [f64; 3], dim: i32, size: f32) -> Vec<([f64; 3], f32)> needs { marrow.WorldRead } {
+    let out: Vec<([f64; 3], f32)> = Vec.new<([f64; 3], f32)>()
+    for i in 0u32..RIM {
+        let a: f32 = TAU * i.to_f32() / RIM.to_f32()
+        let over: [f64; 3] = along([at[0u64], at[1u64] + (2.0f32 + 0.6f32 * size).to_f64(), at[2u64]], [std.f32.cos(a), 0.0f32, std.f32.sin(a)], size * 1.03f32)
+        if ray(dim, over, [0.0f32, -1.0f32, 0.0f32], 4.0f32 + 1.4f32 * size) is .Some(h) {
+            if h.face == 1u8 {
+                out.push(([h.hit_pos.x, ground_top(dim, h) + 0.08, h.hit_pos.z], i.to_f32()))
+            }
+        }
+    }
+    out
+}
+
+// Looks how high the land around a Dawnfall is, with the water on it: one distance in each picture, for
+// all at once would be felt. It is done long before the ring needs it.
+priv fn look_at_land(mut c: Cast) needs { marrow.WorldRead } {
+    if c.spell != .Dawn || c.folded || c.land.len() >= LAND_WAYS * LAND_RINGS {
+        return
+    }
+    let r: f32 = dawn_size(c.stage) * LAND_AT[c.land.len() / LAND_WAYS]
+    for i in 0u64..LAND_WAYS {
+        let a: f32 = TAU * i.to_f32() / LAND_WAYS.to_f32()
+        let over: [f64; 3] = [c.to[0u64] + (r * std.f32.cos(a)).to_f64(), c.to[1u64] + (4.0f32 + 0.8f32 * r).to_f64(), c.to[2u64] + (r * std.f32.sin(a)).to_f64()]
+        let high: f32 = LAND_NONE
+        if ray(c.dim, over, [0.0f32, -1.0f32, 0.0f32], 8.0f32 + 1.8f32 * r) is .Some(h) {
+            if h.face == 1u8 { high = (ground_top(c.dim, h) - c.to[1u64]).to_f32() }
+        }
+        c.land.push(high)
+    }
+    if c.land.len() == LAND_WAYS * LAND_RINGS { c.land = land_from(c.land) }
+}
+
+// What is known about the block at a place, or nothing for air.
+priv fn facts_at(dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.BlockFacts> needs { marrow.WorldRead } {
+    let state: [u32; 1] = [marrow.WorldRead.get_block(dim, x, y, z)]
+    if state[0u64] == 0u32 || state[0u64] == marrow.BLOCK_UNLOADED {
+        return .None
+    }
+    let fact: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts(state, mut fact) == 0u32 || fact[0u64].flags & marrow.BLOCK_KNOWN == 0u32 {
+        return .None
+    }
+    .Some(fact[0u64])
+}
+
+// The top of what the ray hit, or of the water that stands on it. Grass and flowers are not ground.
+priv fn ground_top(dim: i32, h: marrow.BlockHit) -> f64 needs { marrow.WorldRead } {
+    let top: f64 = h.hit_pos.y
+    for down in 0i32..3i32 {
+        let .Some(f) = facts_at(dim, h.x, h.y - down, h.z) else { break }
+        if f.flags & marrow.BLOCK_FLUID_WATER != 0u32 { top = (h.y - down).to_f64() + 0.9 }
+        if f.flags & marrow.BLOCK_FLUID_WATER != 0u32 || f.box_count > 0u32 { break }
+        top = (h.y - down).to_f64()
+    }
+    for up in 1i32..24i32 {
+        let .Some(f) = facts_at(dim, h.x, h.y + up, h.z) else { break }
+        if f.flags & marrow.BLOCK_FLUID_WATER == 0u32 { break }
+        top = (h.y + up).to_f64() + 0.9
+    }
+    top
+}
+
+// Where a spell touches the ground: under its goal, or under the caster.
+priv fn foot_of(a: Ask, eye: [f64; 3], dim: i32) -> [f64; 3] needs { marrow.WorldRead } {
+    let there: bool = !a.folded && (a.spell == .Storm || a.spell == .Quiet || a.spell == .Dawn || a.spell == .Lance)
+    let over: [f64; 3] = if there { along([a.to[0u64], a.to[1u64] + 0.4, a.to[2u64]], a.normal, 0.3f32) } else { [eye[0u64], eye[1u64] - 0.6, eye[2u64]] }
+    if ray(dim, over, [0.0f32, -1.0f32, 0.0f32], 12.0f32) is .Some(h) {
+        if h.face == 1u8 { return [over[0u64], ground_top(dim, h), over[2u64]] }
+    }
+    if there { a.to } else { [eye[0u64], eye[1u64] - EYE, eye[2u64]] }
+}
+
+/// Cells of the floor that are looked up in one picture.
+priv const FLOOR_STEP: u64 = 45u64
+
+// Looks how high the floor around the foot of a cast is, the nearest first and only some in each picture. What stands on
+// it needs that; far from the foot, where nobody looked yet, nothing stands.
+priv fn look_at_floor(mut c: Cast) needs { marrow.WorldRead } {
+    if c.floor.is_empty() { look_at_soil(mut c) }
+    if c.spell == .Dawn {
+        // It has its own look at the land; one cell says that the soil is known.
+        if c.floor.is_empty() { c.floor.push(LAND_NONE) }
+        return
+    }
+    if c.far.is_none() {
+        if c.spell == .Sky && c.mark >= 0.0f32 {
+            c.far = .Some(c.to)
+            look_at_soil(mut c)
+        } else if c.spell == .Storm && !c.folded {
+            c.far = .Some(c.to)
+        } else if c.spell == .Cinder && !c.folded && c.ground.len() > 0u64 {
+            // Two thirds down the crack in the middle.
+            let rows: u64 = fire_cracks(c.stage, false).to_u64()
+            let long: u64 = c.ground.len() / rows
+            let (at, there) = c.ground[(rows / 2u64) * long + long * 2u64 / 3u64]
+            if there > 0.0f32 { c.far = .Some(at) }
+        }
+    }
+    for _ in 0u64..FLOOR_STEP {
+        if c.floor.len() < FLOOR_CELLS {
+            let (high, green) = floor_in(c, c.foot, c.floor.len())
+            c.floor.push(high)
+            c.green.push(green)
+        } else if c.far is .Some(mid) {
+            if c.far_floor.len() >= FLOOR_CELLS { return }
+            let (high, green) = floor_in(c, mid, c.far_floor.len())
+            c.far_floor.push(high)
+            c.green.push(green)
+        } else {
+            return
+        }
+    }
+}
+
+// How much higher than `mid` the floor is in one of the cells around it, and whether grass grows there.
+priv fn floor_in(c: Cast, mid: [f64; 3], n: u64) -> (f32, bool) needs { marrow.WorldRead } {
+    let (dx, dz) = floor_cell(n)
+    let over: [f64; 3] = [std.f64.floor(mid[0u64]) + dx.to_f64() + 0.5, mid[1u64] + 2.3, std.f64.floor(mid[2u64]) + dz.to_f64() + 0.5]
+    let .Some(h) = ray(c.dim, over, [0.0f32, -1.0f32, 0.0f32], 7.0f32) else { return (LAND_NONE, false) }
+    if h.face != 1u8 { return (LAND_NONE, false) }
+    let top: f64 = ground_top(c.dim, h)
+    let green: bool = c.spell == .Sky && c.grass != 0u32 && marrow.WorldRead.get_block(c.dim, h.x, std.f64.floor(top - 0.1).to_i32(), h.z) == c.grass
+    ((top - mid[1u64]).to_f32(), green)
+}
+// What the ground is made of where it strikes, and where a ray of a Prism that hit nothing comes down.
+priv fn look_at_soil(mut c: Cast) needs { marrow.WorldRead } {
+    let there: bool = c.spell == .Dawn || c.spell == .Storm || c.spell == .Quiet || c.spell == .Lance
+    let landed: bool = c.spell == .Sky && c.mark >= 0.0f32
+    let at: [f64; 3] = if there && !c.folded { along(c.to, c.normal, -0.3f32) } else if landed { [c.to[0u64], c.to[1u64] - 0.3, c.to[2u64]] } else { [c.foot[0u64], c.foot[1u64] - 0.3, c.foot[2u64]] }
+    let x: i32 = std.f64.floor(at[0u64]).to_i32()
+    let y: i32 = std.f64.floor(at[1u64]).to_i32()
+    let z: i32 = std.f64.floor(at[2u64]).to_i32()
+    // Below a plant, and below a hole that the spell itself has made.
+    for down in 0i32..5i32 {
+        let .Some(f) = facts_at(c.dim, x, y - down, z) else { break }
+        if f.box_count == 0u32 && f.flags & marrow.BLOCK_FLUID_WATER == 0u32 { continue }
+        let name: [u8; 96] = [0u8; 96]
+        let state: u32 = marrow.WorldRead.get_block(c.dim, x, y - down, z)
+        if marrow.WorldRead.block_state_name(state, mut name) > 0i64 {
+            c.soil = soil_of(name)
+            if c.grass == 0u32 && has(name, "grass_block") { c.grass = state }
+        }
+        break
+    }
+    if c.spell != .Lance || !c.folded { return }
+    for i in 0u64..c.ground.len() {
+        let (end, hits) = c.ground[i]
+        if hits > 0.0f32 { continue }
+        if ray_to_solid(c.dim, end, [0.0f32, -1.0f32, 0.0f32], 12.0f32) is .Some(h) { c.ground[i] = ([h.hit_pos.x, h.hit_pos.y, h.hit_pos.z], 0.01f32) }
+    }
+}
+
+// A ray that goes through grass and flowers.
+priv fn ray_to_solid(dim: i32, from: [f64; 3], dir: [f32; 3], far_to: f32) -> Option<marrow.BlockHit> needs { marrow.WorldRead } {
+    let at: [f64; 3] = from
+    let left: f32 = far_to
+    for _ in 0u32..12u32 {
+        let .Some(h) = ray(dim, at, dir, left) else { return .None }
+        if facts_at(dim, h.x, h.y, h.z) is .Some(f) {
+            if f.box_count > 0u32 || f.flags & marrow.BLOCK_FLUID_WATER != 0u32 { return .Some(h) }
+        }
+        let gone: [f32; 3] = between(at, [h.hit_pos.x, h.hit_pos.y, h.hit_pos.z])
+        // On, past this block.
+        let s: f32 = std.f32.sqrt(dot(gone, gone)) + 0.5f32
+        left -= s
+        if left <= 0.0f32 { return .None }
+        at = along(at, dir, s)
+    }
+    .None
+}
+
+// Where the rays of a Prism end, and how far that is, or below zero where one ends in the air.
+priv fn prism_ground(e: Eye, stage: u32) -> Vec<([f64; 3], f32)> needs { marrow.WorldRead } {
+    let out: Vec<([f64; 3], f32)> = Vec.new<([f64; 3], f32)>()
+    let reach: f32 = pick(stage, [8.0f32, 10.0f32, 13.0f32, 18.0f32])
+    let rays: u32 = if stage >= 4u32 { 15u32 } else { 5u32 }
+    let yaw: f32 = std.f32.atan2(e.dir[2u64], e.dir[0u64])
+    let flat: f32 = std.f32.sqrt(e.dir[0u64] * e.dir[0u64] + e.dir[2u64] * e.dir[2u64])
+    let from: [f64; 3] = along(e.pos, e.dir, ARM + 0.6f32)
+    for i in 0u32..rays {
+        let a: f32 = yaw + (if rays == 5u32 { 0.23f32 * (i.to_f32() - 2.0f32) } else { TAU * i.to_f32() / rays.to_f32() })
+        // The outer ones come down sooner.
+        let dip: f32 = 0.06f32 + 0.05f32 * std.f32.abs(i.to_f32() - 2.0f32) * (if rays == 5u32 { 1.0f32 } else { 0.2f32 })
+        let d: [f32; 3] = unit([std.f32.cos(a) * flat, e.dir[1u64] - dip, std.f32.sin(a) * flat])
+        if ray_to_solid(e.dim, from, d, reach) is .Some(h) {
+            out.push(([h.hit_pos.x, h.hit_pos.y, h.hit_pos.z], reach))
+        } else {
+            out.push((along(from, d, reach), -1.0f32))
+        }
+    }
+    out
+}
+
+/// The cast that an ask makes. Both sides and everyone nearby make the same one.
+priv fn cast_of(a: Ask, power: f32, eye: [f64; 3], dim: i32) -> Cast needs { marrow.WorldRead } {
+    let e: Eye = Eye { pos: eye, dir: a.dir, dim }
+    let ground: Vec<([f64; 3], f32)> = if a.spell == .Cinder {
+        fire_ground(e, a.seed, a.stage, a.folded)
+    } else if a.spell == .Dawn && !a.folded {
+        rim_ground(a.to, dim, dawn_size(a.stage))
+    } else if a.spell == .Lance && a.folded {
+        prism_ground(e, a.stage)
+    } else {
+        Vec.new<([f64; 3], f32)>()
+    }
+    Cast {
+        spell: a.spell, folded: a.folded, stage: a.stage, id: a.number, last: life(a.spell, a.folded, a.stage), from: a.from, to: a.to, normal: a.normal
+        hit: a.hit, seed: a.seed, strength: power, ground, spots: Vec.new<Spot>(), dim, caster: eye, foot: foot_of(a, eye, dim)
+    }
+}
+
+// Aims the spell of a rune.
+priv fn aim_at(s: Live, e: Eye, r: Rune, spell: Spell) -> Ask needs { marrow.WorldRead } {
+    let reach: f32 = reach_of(spell, r.folded, r.stage)
+    let to: [f64; 3] = along(e.pos, e.dir, reach)
+    let normal: [f32; 3] = [-e.dir[0u64], -e.dir[1u64], -e.dir[2u64]]
+    let hit: bool = false
+    // A great spell looks past what is right in front of the eye.
+    let near: f32 = near_of(spell, r.stage)
+    if ray(e.dim, along(e.pos, e.dir, near), e.dir, reach - near) is .Some(h) {
+        to = [h.hit_pos.x, h.hit_pos.y, h.hit_pos.z]
+        normal = face_normal(h.face)
+        hit = true
+        if h.face == prim.FACE_NONE {
+            // What it looks past was the ground itself, and the goal lies in it. It belongs on top.
+            let top: Option<marrow.BlockHit> = if spell == .Quiet { ray(e.dim, e.pos, e.dir, reach) } else { ray(e.dim, [to[0u64], e.pos[1u64] + 2.0, to[2u64]], [0.0f32, -1.0f32, 0.0f32], reach) }
+            if top is .Some(g) {
+                if g.face != prim.FACE_NONE {
+                    to = [g.hit_pos.x, g.hit_pos.y, g.hit_pos.z]
+                    normal = face_normal(g.face)
+                }
+            }
+        }
+    } else if spell == .Storm || spell == .Dawn {
+        // What comes from above needs ground.
+        if ray(e.dim, to, [0.0f32, -1.0f32, 0.0f32], 160.0f32) is .Some(h) {
+            to = [h.hit_pos.x, h.hit_pos.y, h.hit_pos.z]
+            normal = [0.0f32, 1.0f32, 0.0f32]
+            hit = true
+        }
+    }
+    if spell == .Sky {
+        if r.folded {
+            if hit { to = along(to, e.dir, -0.6f32) }
+        } else {
+            to = [e.pos[0u64], e.pos[1u64] - 1.6, e.pos[2u64]]
+        }
+    }
+    let a: Ask = Ask {
+        session: s.session, number: s.number, spell, folded: r.folded, stage: r.stage, seed: r.seed, miss: r.miss, from: r.plane.pos, to, normal, dir: e.dir, hit
+    }
+    let _: bool = onto_foe(mut a, e.pos, e.dim)
+    a
+}
+
+priv fn release_sound(c: Cast) needs { Hand } {
+    let s: u32 = c.stage
+    // Greater spells are lower and louder, and have a floor of thunder under them.
+    let low: f32 = pick(s, [1.0f32, 0.88f32, 0.74f32, 0.6f32])
+    let loud: f32 = pick(s, [1.0f32, 1.3f32, 2.0f32, 4.0f32])
+    if s >= 3u32 {
+        say("minecraft:entity.warden.sonic_boom", c.from, c.dim, 0.35f32 * loud, low)
+    }
+    if s >= 4u32 {
+        say("minecraft:entity.lightning_bolt.thunder", c.from, c.dim, 2.0f32, 0.6f32)
+        say("minecraft:item.totem.use", c.from, c.dim, 0.35f32, 0.6f32)
+    }
+    match c.spell {
+        .Lance => {
+            say("minecraft:item.trident.thunder", c.from, c.dim, 0.35f32 * loud, 1.9f32 * low)
+            say("minecraft:block.amethyst_cluster.break", c.from, c.dim, 0.9f32, 1.4f32 * low)
+            if c.folded {
+                say("minecraft:block.glass.break", c.from, c.dim, 0.5f32, 1.5f32)
+            } else if c.hit {
+                say("minecraft:entity.firework_rocket.blast", c.to, c.dim, 0.8f32 * loud, 0.7f32 * low)
+            }
+        }
+        .Quiet => {
+            say("minecraft:block.beacon.deactivate", c.from, c.dim, 0.9f32, 0.5f32)
+            say("minecraft:block.portal.trigger", if c.folded { c.from } else { c.to }, c.dim, 0.25f32 * loud, 1.6f32 * low)
+        }
+        .Ward => {
+            say("minecraft:block.beacon.activate", c.from, c.dim, 0.7f32, 1.6f32 * low)
+            if c.folded {
+                say("minecraft:block.amethyst_block.resonate", c.from, c.dim, 1.0f32, 1.2f32)
+                say("minecraft:entity.experience_orb.pickup", c.from, c.dim, 0.3f32, 0.7f32)
+            } else {
+                say("minecraft:block.anvil.land", c.from, c.dim, 0.18f32, 1.8f32 * low)
+            }
+        }
+        .Cinder => {
+            say("minecraft:item.firecharge.use", c.from, c.dim, loud, 0.7f32 * low)
+            say("minecraft:entity.blaze.shoot", c.from, c.dim, 0.6f32 * loud, 0.6f32 * low)
+        }
+        .Sky => {
+            if c.folded {
+                say("minecraft:entity.enderman.teleport", c.from, c.dim, 0.5f32, 1.5f32)
+                say("minecraft:entity.enderman.teleport", c.to, c.dim, 0.5f32, 1.1f32)
+            } else {
+                say("minecraft:entity.wind_charge.wind_burst", c.from, c.dim, loud, 0.8f32 * low)
+                say("minecraft:entity.breeze.jump", c.from, c.dim, 0.8f32, 0.9f32 * low)
+            }
+        }
+        .Storm => {
+            say("minecraft:item.trident.riptide_1", c.from, c.dim, 0.6f32, 0.7f32 * low)
+            say("minecraft:block.respawn_anchor.set_spawn", c.from, c.dim, 0.7f32, 1.6f32 * low)
+        }
+        .Dawn => {
+            say("minecraft:block.end_portal.spawn", c.from, c.dim, 0.35f32 * loud, 1.2f32 * low)
+            say("minecraft:block.beacon.activate", c.from, c.dim, 1.0f32, 0.5f32)
+        }
+    }
+}
+
+priv fn middle(line: [[f32; 2]]) -> [f32; 2] {
+    let mid: [f32; 2] = [0.0f32, 0.0f32]
+    for q in line {
+        mid[0u64] += q[0u64] / line.len().to_f32()
+        mid[1u64] += q[1u64] / line.len().to_f32()
+    }
+    mid
+}
+
+priv fn moved(line: [[f32; 2]], by: [f32; 2]) -> Vec<[f32; 2]> {
+    let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(line.len())
+    for q in line {
+        out.push([q[0u64] + by[0u64], q[1u64] + by[1u64]])
+    }
+    out
+}
+
+/// Seconds that the pen has to rest before a rune locks. A line or a wedge may be the beginning
+/// of something else, so they wait longer.
+pub fn rest_for(spell: Spell) -> f32 {
+    match spell {
+        .Lance => 0.30f32,
+        .Sky => 0.30f32,
+        .Storm => 0.24f32,
+        _ => 0.17f32,
+    }
+}
+
+// Whether nothing is asked of the player: creative, or a server without Arcana, where all of it is
+// only light.
+priv fn is_free(s: Live) -> bool {
+    s.feel.free || s.alone
+}
+
+// Whether the player may cast `spell`, as far as one can tell here. The server decides.
+priv fn may_cast(s: Live, spell: Spell) -> bool needs { Hand } {
+    if s.rested[page(spell)] < REST {
+        return false
+    }
+    if is_free(s) {
+        return true
+    }
+    if s.book.rank[page(spell)] == 0u32 {
+        let (item, words) = token_of(spell)
+        if !s.book.awake && spell != .Lance {
+            tell("The ink does not know you yet. Hold an amethyst shard and draw a line.", 0xBFC4F0u32)
+            return false
+        }
+        if !s.feel.holds(item) {
+            let name: str = name_of(spell, false)
+            tell("${name} asks for ${words} in your hand, once.", 0xBFC4F0u32)
+            return false
+        }
+        return true
+    }
+    if stage_room(s.book, spell, false) == 0u32 {
+        tell(reason_of(reason_id(.Dry)), 0xBFC4F0u32)
+        return false
+    }
+    true
+}
+
+// How far a rune can be charged here. One that is learned right now goes to its first stage.
+priv fn room_here(s: Live, spell: Spell) -> u32 {
+    std.num.max<u32>(stage_room(s.book, spell, is_free(s)), 1u32)
+}
+
+priv fn celebrate(mut s: Live, e: Eye, spell: Spell, rank: u32) needs { Hand } {
+    s.fete = .Some((spell, rank))
+    s.fete_t = 0.0f32
+    let name: str = name_of(spell, false)
+    let other: str = name_of(spell, true)
+    let num: str = numeral(rank)
+    s.title = "${name} ${num}"
+    s.title_rgb = tint_of(spell)
+    tell(if rank == 1u32 { "Sneak while you let go: ${other}" } else { "It can hold ${num} rings now" }, 0xBFC4F0u32)
+    Hand.shake(0.8f32 + 0.5f32 * rank.to_f32(), 0.0f32)
+    say("minecraft:ui.toast.challenge_complete", e.pos, e.dim, 0.7f32, 0.9f32 + 0.1f32 * rank.to_f32())
+    say("minecraft:block.beacon.power_select", e.pos, e.dim, 1.0f32, 1.2f32)
+    say("minecraft:block.amethyst_block.resonate", e.pos, e.dim, 1.5f32, 0.8f32)
+}
+
+priv fn tint_of(spell: Spell) -> u32 {
+    match spell {
+        .Lance => 0x4FC3FFu32,
+        .Quiet => 0xB466FFu32,
+        .Ward => 0xFFA238u32,
+        .Cinder => 0xFF7A22u32,
+        .Sky => 0x58E6B4u32,
+        .Storm => 0x8C96FFu32,
+        .Dawn => 0xFFC24Au32,
+    }
+}
+
+// Ends the drawing with what was read from it. `held` keeps the rune in front of the eye.
+priv fn settle(mut s: Live, e: Eye, found: Option<Match>, held: bool) needs { Hand } {
+    s.drawing = false
+    s.guess = .None
+    s.count += 1u32
+    let line_now: Vec<[f32; 2]> = std.mem.replace<Vec<[f32; 2]>>(mut s.line, Vec.new<[f32; 2]>())
+    let r: Rune = Rune {
+        plane: s.plane
+        spell: .None
+        t: 0.0f32
+        strength: 0.0f32
+        drawn: if line_now.len() >= 2u64 { cut(line_now) } else { Vec.new<[f32; 2]>() }
+        ideal: Vec.new<[f32; 2]>()
+        ring: [0.0f32, 0.0f32]
+        seed: s.count
+        cast: false
+    }
+    if found is .Some(m) {
+        if m.miss <= LOOSE && may_cast(s, m.spell) {
+            let clean: bool = m.miss <= TRUE_HAND
+            s.streak = if clean { s.streak + 1u32 } else { 0u32 }
+            r.spell = .Some(m.spell)
+            r.strength = 1.0f32 - part(m.miss, CLEAN * 0.5f32, LOOSE)
+            r.streak = s.streak
+            r.miss = m.miss
+            r.power = power_of(m.miss, s.streak)
+            r.held = held
+            r.room = room_here(s, m.spell)
+            r.folded = s.feel.sneak
+            // The rune hangs where it was drawn, not where the ring opened.
+            let mid: [f32; 2] = middle(m.ideal)
+            r.plane.pos = Plane.at(s.plane, mid)
+            r.ring = [-mid[0u64], -mid[1u64]]
+            r.drawn = moved(m.drawn, r.ring)
+            r.ideal = moved(m.ideal, r.ring)
+            let way: [f32; 3] = between(e.pos, r.plane.pos)
+            s.out = std.f32.sqrt(dot(way, way))
+            s.aim = unit(way)
+            s.last = .Some(m.spell)
+            // Each good rune in a row rings a step higher on the scale.
+            let high: f32 = 1.0f32 + 0.122f32 * std.num.min<u32>(s.streak, 6u32).to_f32()
+            say("minecraft:block.respawn_anchor.charge", r.plane.pos, e.dim, 0.5f32, 1.5f32)
+            say("minecraft:block.note_block.bell", r.plane.pos, e.dim, if clean { 0.45f32 } else { 0.2f32 }, high)
+        }
+    }
+    if r.spell is .None {
+        s.streak = 0u32
+        say("minecraft:block.fire.extinguish", s.plane.pos, e.dim, 0.3f32, 0.7f32)
+    }
+    s.runes.push(r)
+}
+
+// A tap of the key: the hand remembers the last rune.
+priv fn echo(mut s: Live, e: Eye, spell: Spell) needs { Hand } {
+    let ideal: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(POINTS)
+    let small: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(POINTS)
+    for q in cut(outline(spell)) {
+        ideal.push([q[0u64] * 0.62f32, q[1u64] * 0.62f32])
+        small.push([q[0u64] * 0.10f32, q[1u64] * 0.10f32])
+    }
+    let streak: u32 = s.streak
+    // Halfway between a clean and a loose hand; it neither helps nor ends a row of good runes.
+    settle(mut s, e, .Some(Match { spell, miss: CLEAN, drawn: small, ideal }), false)
+    s.streak = streak
+}
+
+priv fn draw(mut s: Live, e: Eye, dt: f32) needs { Hand } {
+    s.open_for += dt
+    if Plane.under(s.plane, e.pos, e.dir) is .Some(q) {
+        let n: u64 = s.line.len()
+        let step_by: f32 = if n > 0u64 { far(s.line[n - 1u64], q) } else { 1.0f32 }
+        // Two blocks a second is a quick hand.
+        let quick: f32 = if n > 0u64 && dt > 0.0f32 { math.clamp01(step_by / dt / 2.0f32) } else { 0.0f32 }
+        s.pen += (quick - s.pen) * (1.0f32 - std.f32.exp(-dt * 30.0f32))
+        if step_by > 0.018f32 {
+            if n > 0u64 && n < 900u64 {
+                s.hum += step_by
+            }
+            if n < 900u64 {
+                s.line.push(q)
+            }
+            // A slow hand still draws; a resting one only trembles.
+            if step_by > 0.02f32 + 0.35f32 * dt || n < 3u64 {
+                s.rest = 0.0f32
+                s.guess = .None
+                s.guessed = false
+            }
+            // Every bit of ink rings a little higher.
+            if s.hum > 0.42f32 {
+                s.hum = 0.0f32
+                let high: f32 = std.f32.min(0.9f32 + 0.09f32 * length(s.line), 1.8f32)
+                say("minecraft:block.amethyst_block.hit", Plane.at(s.plane, q), e.dim, 0.45f32, high)
+            }
+        }
+        s.rest += dt
+    }
+    let long: f32 = length(s.line)
+    s.empty_for = if long < 0.2f32 { s.empty_for + dt } else { 0.0f32 }
+    // A pause: what is it so far?
+    if s.rest > 0.06f32 && !s.guessed && long > 0.7f32 {
+        s.guessed = true
+        if read(s.line) is .Some(m) {
+            if m.miss <= LOOSE {
+                s.guess = .Some(move m)
+            }
+        }
+    }
+    if s.guess is .Some(m) {
+        if s.rest >= rest_for(m.spell) {
+            settle(mut s, e, .Some(m.clone()), true)
+        }
+    }
+}
+
+// The first shard in a hand hums, so that a player finds the ring without being told elsewhere.
+priv fn beckon(mut s: Live, e: Eye, gap: f32) needs { Hand } {
+    s.call = std.f32.max(s.call - gap, 0.0f32)
+    if s.book.awake || s.drawing || s.call > 0.0f32 || is_free(s) || !s.feel.holds("minecraft:amethyst_shard") {
+        return
+    }
+    s.call = 24.0f32
+    tell("The shard hums. Hold R or left Alt, and draw a line with your eyes.", 0x4FC3FFu32)
+    say("minecraft:block.amethyst_block.resonate", e.pos, e.dim, 1.0f32, 0.9f32)
+    say("minecraft:block.amethyst_block.chime", e.pos, e.dim, 1.0f32, 0.7f32)
+}
+
+// Says what could come next, while the ring is empty.
+priv fn hint(s: Live) needs { Hand } {
+    if !s.book.awake {
+        if s.feel.holds("minecraft:amethyst_shard") {
+            tell("Keep holding, and draw a line with your eyes.", 0x4FC3FFu32)
+        } else {
+            tell("The air listens. Come back with an amethyst shard in your hand.", 0xBFC4F0u32)
+        }
+        return
+    }
+    for spell in PATH {
+        if is_ripe(s.book, spell) {
+            let (_, words) = gift_of(s.book.rank[page(spell)])
+            let name: str = name_of(spell, false)
+            tell("${name} is ready to rise. Cast it with ${words} in your hand.", tint_of(spell))
+            return
+        }
+    }
+    // What is nearly there pulls more than what is only new.
+    if s.last is .Some(spell) {
+        let full: f32 = mastery_full(s.book.rank[page(spell)])
+        let have: f32 = s.book.mastery[page(spell)]
+        if s.book.rank[page(spell)] < RANKS && have >= 0.6f32 * full {
+            let name: str = name_of(spell, false)
+            let num: str = numeral(s.book.rank[page(spell)])
+            tell("${name} ${num}: ${have.to_u32()} of ${full.to_u32()} learned.", tint_of(spell))
+            return
+        }
+    }
+    if next_rune(s.book) is .Some(spell) {
+        let (_, words) = token_of(spell)
+        let name: str = name_of(spell, false)
+        let figure: str = figure_of(spell)
+        tell("${name}: draw ${figure} with ${words} in your hand.", tint_of(spell))
+    }
+}
+
+// How much is in a held rune: `1`, and one more for each ring that shuts.
+priv fn weight_of(r: Rune) -> f32 {
+    let size: f32 = 1.0f32
+    for i in 1u64..4u64 {
+        if (i + 1u64).to_u32() <= r.room {
+            size += part(r.wait, CHARGE[i - 1u64], CHARGE[i])
+        }
+    }
+    size
+}
+
+// A held rune floats out in front of the eye, further the bigger it is, and heavier too. Returns the way
+// from the eye to it, how far that is, and its plane.
+priv fn float_out(r: Rune, aim: [f32; 3], far_out: f32, pos: [f64; 3], dir: [f32; 3], dt: f32) -> ([f32; 3], f32, Plane) {
+    let size: f32 = weight_of(r)
+    let k: f32 = 1.0f32 - std.f32.exp(-dt * part(r.t, 0.0f32, RINGS) * 22.0f32 / (0.6f32 + 0.4f32 * size))
+    let to: [f32; 3] = unit([math.lerp(aim[0u64], dir[0u64], k), math.lerp(aim[1u64], dir[1u64], k), math.lerp(aim[2u64], dir[2u64], k)])
+    let d: f32 = math.lerp(far_out, 1.9f32 + 0.95f32 * size, 1.0f32 - std.f32.exp(-dt * 7.0f32))
+    (to, d, Plane.facing(along(pos, to, d), [-to[0u64], -to[1u64], -to[2u64]]))
+}
+
+// Moves a rune on. Returns `true` when its spell leaves now.
+priv fn charge(mut s: Live, mut r: Rune, e: Eye, spell: Spell, down: bool, dt: f32) -> bool needs { Hand } {
+    let before: f32 = r.t
+    r.pulse += dt
+    r.t = before + dt
+    if before < RINGS && r.t >= RINGS {
+        r.pulse = 0.0f32
+        say("minecraft:block.amethyst_cluster.place", r.plane.pos, e.dim, 1.0f32, 0.7f32)
+        say("minecraft:block.note_block.chime", r.plane.pos, e.dim, 0.5f32, 1.2f32)
+    }
+    if r.held && !down {
+        r.held = false
+    }
+    if !r.held {
+        return r.t >= LOCK && !r.cast
+    }
+    let size: f32 = weight_of(r)
+    let (aim, far_out, plane) = float_out(r, s.aim, s.out, e.pos, e.dir, dt)
+    s.aim = aim
+    s.out = far_out
+    r.plane = plane
+    r.folded = s.feel.sneak
+    if r.t < RINGS + 0.02f32 {
+        return false
+    }
+    r.t = RINGS + 0.02f32
+    r.wait += dt
+    r.left = if is_free(s) { 1.0f32 } else { math.clamp01((s.book.ink - cost(spell, r.stage)) / ink_room(s.book)) }
+    if r.stage < r.room && r.wait >= CHARGE[r.stage.to_u64()] {
+        r.stage += 1u32
+        r.pulse = 0.0f32
+        let st: u32 = r.stage
+        // A ring shuts: a click, a chord that climbs, and a floor that moves.
+        say("minecraft:block.respawn_anchor.charge", r.plane.pos, e.dim, 0.8f32, pick(st, [1.0f32, 1.0f32, 0.8f32, 0.6f32]))
+        say("minecraft:block.amethyst_cluster.place", r.plane.pos, e.dim, 1.2f32, pick(st, [0.7f32, 0.9f32, 1.05f32, 1.4f32]))
+        say("minecraft:block.note_block.chime", r.plane.pos, e.dim, 0.7f32, pick(st, [1.0f32, 1.26f32, 1.5f32, 2.0f32]))
+        if st >= 3u32 {
+            say("minecraft:block.end_portal_frame.fill", r.plane.pos, e.dim, 1.0f32, 0.6f32)
+        }
+        if st >= 4u32 {
+            say("minecraft:entity.warden.heartbeat", r.plane.pos, e.dim, 2.0f32, 0.5f32)
+            say("minecraft:entity.lightning_bolt.thunder", r.plane.pos, e.dim, 0.5f32, 0.5f32)
+        }
+        Hand.shake(pick(st, [0.0f32, 0.35f32, 0.8f32, 1.8f32]), pick(st, [0.0f32, -0.4f32, -0.8f32, -1.6f32]))
+    }
+    // The more is in it, the more the world hums along.
+    s.murmur += dt
+    if s.murmur > 0.42f32 && r.stage >= 2u32 {
+        s.murmur = 0.0f32
+        let st: u32 = r.stage
+        say("minecraft:block.beacon.ambient", r.plane.pos, e.dim, 0.5f32 * st.to_f32(), 0.6f32 + 0.22f32 * size)
+        if st >= 3u32 {
+            Hand.shake(0.10f32 * (st - 1u32).to_f32(), 0.0f32)
+        }
+    }
+    false
+}
+
+// Takes a book that the server sent.
+priv fn open_book(mut s: Live, b: Book) {
+    s.book = b.clone()
+}
+
+// Hears one word of the server.
+priv fn hear_word(mut s: Live, e: Eye, m: Word) needs { marrow.WorldRead, Hand } {
+    let mine: bool = m.who == s.me
+    match m.why {
+        .Here => {
+            // The answer to an older greeting says nothing about this one.
+            if m.num != s.session { return }
+            s.wonder = 0.0f32
+            s.me = m.who
+            s.here = true
+            s.alone = false
+            open_book(mut s, m.book)
+        }
+        .Book => open_book(mut s, m.book),
+        .No => {
+            open_book(mut s, m.book)
+            let words: str = reason_of(m.extra)
+            if words.len() > 0u64 { tell(words, 0xBFC4F0u32) }
+            for i in 0u64..s.casts.len() {
+                // What did not happen goes out.
+                if s.casts[i].who == 0u32 && s.casts[i].id == m.num { cut_off(mut s.casts[i]) }
+            }
+        }
+        .Rose => {
+            open_book(mut s, m.book)
+            celebrate(mut s, e, m.spell, m.extra)
+        }
+        .Ripe => {
+            open_book(mut s, m.book)
+            let (_, words) = gift_of(s.book.rank[page(m.spell)])
+            let name: str = name_of(m.spell, false)
+            tell("${name} is ready to rise. Cast it with ${words} in your hand.", tint_of(m.spell))
+            say("minecraft:block.amethyst_block.resonate", e.pos, e.dim, 1.2f32, 1.3f32)
+            say("minecraft:entity.player.levelup", e.pos, e.dim, 0.5f32, 1.4f32)
+        }
+        .Hit => {
+            // A sound only for the one who hit: higher when it killed.
+            say("minecraft:entity.arrow.hit_player", e.pos, e.dim, 0.18f32, if m.extra > 0u32 { 0.7f32 } else { 1.5f32 })
+            for i in 0u32..std.num.min<u32>(m.extra, 8u32) {
+                if s.souls.len() < 24u64 {
+                    s.count += 1u32
+                    s.souls.push(Soul { from: m.at, t: -0.07f32 * i.to_f32(), ink: 7.0f32, seed: s.count, spell: m.spell })
+                }
+            }
+        }
+        .Kept => {
+            for i in 0u64..s.casts.len() {
+                if s.casts[i].who == 0u32 && s.casts[i].spell == .Ward && !s.casts[i].folded {
+                    s.casts[i].front = 0.0f32
+                    s.casts[i].kept += m.amount
+                    s.casts[i].spots = struck_from(s.feel, e.pos, s.casts[i].t)
+                }
+            }
+            say("minecraft:item.shield.block", e.pos, e.dim, 0.6f32, 1.5f32)
+            say("minecraft:block.amethyst_block.chime", e.pos, e.dim, 1.2f32, 0.6f32 + 0.05f32 * m.amount)
+            Hand.shake(0.5f32, 0.0f32)
+        }
+        .Broke => {
+            for i in 0u64..s.casts.len() {
+                let own: bool = if mine { s.casts[i].who == 0u32 } else { s.casts[i].who == m.who }
+                if own && s.casts[i].spell == .Ward && !s.casts[i].folded && s.casts[i].mark < 0.0f32 {
+                    s.casts[i].mark = s.casts[i].t
+                    s.casts[i].last = s.casts[i].t + 0.9f32
+                }
+            }
+        }
+        .Bolt => {
+            for i in 0u64..s.casts.len() {
+                if !is_of(s.casts[i], m, mine) || !s.casts[i].led { continue }
+                let had: bool = false
+                for q in s.casts[i].spots {
+                    // It comes twice to the caster.
+                    if q.at[0u64] == m.at[0u64] && q.at[2u64] == m.at[2u64] && s.casts[i].t - q.t < 0.3f32 { had = true }
+                }
+                if !had && s.casts[i].spots.len() < 96u64 {
+                    s.casts[i].spots.push(Spot { at: m.at, t: s.casts[i].t })
+                }
+            }
+        }
+        .Lost => {
+            if m.num != s.session { return }
+            s.here = false
+            s.alone = false
+            s.greets = 0u32
+            s.greet_in = 0.0f32
+            if m.amount != KEEP_YOURS { open_book(mut s, m.book) }
+            tell(reason_of(NO_BUSY), 0xBFC4F0u32)
+            for i in 0u64..s.casts.len() {
+                if s.casts[i].who == 0u32 && s.casts[i].id == m.extra { cut_off(mut s.casts[i]) }
+            }
+        }
+        .Cut => {
+            for i in 0u64..s.casts.len() {
+                if s.casts[i].who == (if mine { 0u32 } else { m.who }) { cut_off(mut s.casts[i]) }
+            }
+        }
+        .Land => {
+            for i in 0u64..s.casts.len() {
+                if is_of(s.casts[i], m, mine) && s.casts[i].mark < 0.0f32 && m.spell != .Sky {
+                    // The server meant another foe than this client did. It is still early in the spell.
+                    s.casts[i].to = m.at
+                    s.casts[i].land = Vec.new<f32>()
+                    if m.spell == .Dawn { s.casts[i].ground = rim_ground(m.at, s.casts[i].dim, dawn_size(s.casts[i].stage)) }
+                } else if is_of(s.casts[i], m, mine) && s.casts[i].mark < 0.0f32 {
+                    land(mut s.casts[i], m.at)
+                    quake(s.casts[i], m.at, pick(s.casts[i].stage, [0.0f32, 0.0f32, 4.0f32, 9.0f32]), 8.0f32)
+                }
+            }
+        }
+    }
+}
+
+// Where a blow came from: whoever stands nearest.
+priv fn struck_from(feel: Feel, at: [f64; 3], t: f32) -> Vec<Spot> {
+    let out: Vec<Spot> = Vec.new<Spot>()
+    let best: f32 = 400.0f32
+    for foe in feel.foes {
+        let d: [f32; 3] = between(at, foe)
+        if dot(d, d) < best {
+            best = dot(d, d)
+            out.clear()
+            out.push(Spot { at: foe, t })
+        }
+    }
+    out
+}
+
+priv fn is_of(c: Cast, m: Word, mine: bool) -> bool {
+    c.id == m.num && c.spell == m.spell && (if mine { c.who == 0u32 } else { c.who == m.who })
+}
+
+// Draws what someone else casts: their seal at the moment it lets go, and the spell.
+priv fn hear_show(mut s: Live, e: Eye, one: Show) needs { marrow.WorldRead } {
+    if s.me == 0u32 || one.who == s.me || one.dim != e.dim || s.casts.len() >= 24u64 {
+        return
+    }
+    for c in s.casts {
+        if c.who == one.who && c.id == one.ask.number { return }
+    }
+    let c: Cast = cast_of(one.ask, one.power, one.eye, one.dim)
+    c.who = one.who
+    c.led = c.spell == .Storm || c.spell == .Sky
+    s.casts.push(move c)
+    let_loose(mut s, one)
+}
+
+/// Hears what the server says.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Gpu, marrow.WorldRead } {
+    let .Some(root) = roots(false) else { return }
+    match std.hot.try_box_claim<Live>(root.live) {
+        .Claimed { value } => {
+            let s: Live = move value
+            let e: Eye = eye()
+            let buf: [u8; 256] = [0u8; 256]
+            let box: u64 = s.outbox
+            for _ in 0u32..128u32 {
+                let .Some((_, len)) = marrow.Net.recv(marrow.channel_hash(TO_OTHERS), mut buf) else { break }
+                if len.to_u64() == SHOW_BYTES {
+                    if Show.unpack(buf[0u64..SHOW_BYTES]) is .Some(one) { hear_show(mut s, e, one) }
+                } else if len.to_u64() == SIGN_BYTES {
+                    if Sign.unpack(buf[0u64..SIGN_BYTES]) is .Some(n) { hear_sign(mut s, n) }
+                }
+            }
+            for _ in 0u32..256u32 {
+                let .Some((_, len)) = marrow.Net.recv(marrow.channel_hash(TO_CLIENT), mut buf) else { break }
+                if len.to_u64() == WORD_BYTES {
+                    if Word.unpack(buf[0u64..WORD_BYTES]) is .Some(m) {
+                        provide { IntoOutbox(box) } { hear_word(mut s, e, m) }
+                    }
+                }
+            }
+            let _: Option<Live> = std.hot.try_box_put<Live>(root.live, move s)
+        }
+        _ => {}
+    }
+}
+
+// Greets the server until it answers. One that stays silent for so long does not know Arcana.
+@overflow(wrap)
+priv fn greet_server(mut s: Live, dt: f32) needs { marrow.Core, marrow.Net, Hand } {
+    let now: u64 = marrow.Core.monotonic_ns()
+    if s.session == 0u32 || (now > s.clock && now - s.clock > 3_000_000_000u64) {
+        // The first picture, or the first one for a while: this may be another server.
+        s.session = ((now >> 10u64) & 0xFFFF_FFFFu64).to_u32() | 1u32
+        s.here = false
+        s.alone = false
+        s.hinted = false
+        s.wonder = 0.0f32
+        s.greets = 0u32
+        s.greet_in = 0.0f32
+        s.number = 0u32
+    }
+    s.clock = now
+    if s.wonder > 0.0f32 {
+        s.wonder -= dt
+        if s.wonder <= 0.0f32 && s.alone {
+            s.hinted = true
+            tell("This server does not know Arcana. What you draw here is only light.", 0xBFC4F0u32)
+        }
+    }
+    if s.here || s.alone {
+        return
+    }
+    s.greet_in -= dt
+    if s.greet_in > 0.0f32 {
+        return
+    }
+    if s.greets >= 5u32 {
+        s.alone = true
+        return
+    }
+    // Before the player is in the world nothing is sent, and that is no answer from the server either.
+    if say_hello(s) {
+        s.greets += 1u32
+        s.greet_in = 1.0f32
+    } else {
+        s.greet_in = 0.1f32
+    }
+}
+
+// Greets the server once. False when nothing went out.
+priv fn say_hello(s: Live) -> bool needs { marrow.Net } {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(HELLO_BYTES)
+    w.push_u32_le(ASK_VERSION)
+    w.push_u32_le(s.session)
+    marrow.Net.send_server(marrow.channel_hash(TO_SERVER), w.into_vec())
+}
+
+// The spell leaves its rune: the picture at once, the deeds when the server agrees. When the ask does not
+// go out there is no spell: nothing is paid, and the rune falls apart.
+priv fn cast(mut s: Live, mut r: Rune, e: Eye, spell: Spell) needs { marrow.WorldRead, marrow.Net, Hand } {
+    // The server may only have been slow. The greeting goes ahead of the cast, so that the cast counts too.
+    let heard: bool = !s.alone || say_hello(s)
+    s.number += 1u32
+    let a: Ask = aim_at(s, e, r, spell)
+    if !heard || !marrow.Net.send_server(marrow.channel_hash(TO_SERVER), Ask.pack(a)) {
+        // The number stays used: numbers only have to go up, and should the ask get out after all, the next
+        // cast must not look like the same one again.
+        r.spell = .None
+        r.t = 0.0f32
+        r.held = false
+        tell("The world does not hear you yet. The light comes back to you.", 0xBFC4F0u32)
+        return
+    }
+    if s.alone && !s.hinted { s.wonder = 2.0f32 }
+    r.cast = true
+    // The cast itself tells the others that the seal is gone.
+    s.shown = .None
+    let k: u64 = page(spell)
+    s.rested[k] = 0.0f32
+    if !is_free(s) && s.book.rank[k] > 0u32 {
+        if s.book.rank[k] < RANKS && !is_ripe(s.book, spell) {
+            let (item, _) = gift_of(s.book.rank[k])
+            if s.feel.holds(item) {
+                // The gift stays in the hand, and the player learns what it still wants.
+                let more: u32 = std.f32.ceil(mastery_full(s.book.rank[k]) - s.book.mastery[k]).to_u32()
+                let name: str = name_of(spell, false)
+                tell("${name} is not ready for that. ${more} more to learn: hit, kill, draw it clean.", 0xBFC4F0u32)
+            }
+        }
+        s.book.ink = std.f32.max(s.book.ink - cost(spell, r.stage), 0.0f32)
+    }
+    let c: Cast = cast_of(a, r.power, head_of(e), e.dim)
+    c.led = s.here && spell == .Storm
+    let box: u64 = s.outbox
+    provide { OnlyCues(box) } { begin(c, e.dir) }
+    // One ward at a time: the new one takes the place of the old one.
+    if spell == .Ward && !r.folded {
+        for i in 0u64..s.casts.len() {
+            if s.casts[i].who == 0u32 && s.casts[i].spell == .Ward && !s.casts[i].folded {
+                s.casts[i].last = std.f32.min(s.casts[i].last, s.casts[i].t + 0.5f32)
+                s.casts[i].mark = s.casts[i].t
+            }
+        }
+    }
+    s.casts.push(move c)
+}
+
+priv fn step(mut s: Live, dt: f32) needs { marrow.Core, marrow.Input, marrow.Gpu, marrow.Ui, marrow.WorldRead, marrow.Net, Hand, marrow.Save } {
+    if !s.looked { look_up(mut s) }
+    greet_server(mut s, dt)
+    for i in 0u64..7u64 { s.rested[i] += dt }
+    let e: Eye = eye()
+    let open: bool = marrow.Ui.gui_screen_open()
+    let down: bool = !open && (marrow.Input.key_down(marrow.KEY_R) || marrow.Input.key_down(marrow.KEY_LEFT_ALT))
+    if s.notice.pending { down = warn(mut s, down, open, dt) }
+    let busy: bool = down || s.drawing || s.runes.len() > 0u64 || s.casts.len() > 0u64 || s.souls.len() > 0u64
+
+    // At rest only the ink needs to know about the world, and not in every picture.
+    s.feel_age += dt
+    if busy || s.feel_age > 0.25f32 {
+        let gap: f32 = s.feel_age
+        s.feel_age = 0.0f32
+        let foes: Vec<([f64; 3], f32)> = Vec.new<([f64; 3], f32)>()
+        for c in s.casts {
+            // Only where no server says what is struck.
+            if !c.led {
+                if storm_place(c) is .Some(p) { foes.push(p) }
+            }
+            // A ward shows from where it is struck.
+            if c.spell == .Ward && !c.folded && c.who == 0u32 { foes.push((c.caster, 8.0f32)) }
+        }
+        s.feel = feel_now(marrow.LOCAL_PLAYER_ID, e.pos, e.dim, foes)
+        beckon(mut s, e, gap)
+        let room: f32 = ink_room(s.book)
+        if s.book.ink < room {
+            s.book.ink = std.f32.min(s.book.ink + gap * ink_flow(s.feel.sky, s.feel.lamp, s.feel.day, s.feel.rain), room)
+        }
+    }
+    if e.dim != s.dim {
+        // Another world. Nothing that hung in the last one is here.
+        s.dim = e.dim
+        s.drawing = false
+        s.runes.clear()
+        s.casts.clear()
+        s.souls.clear()
+        s.others.clear()
+    }
+    if s.feel.dead && busy {
+        // The hand lets go without a word: a rune that was held is not cast.
+        s.drawing = false
+        down = false
+        s.runes.clear()
+        for i in 0u64..s.casts.len() {
+            if s.casts[i].who == 0u32 { cut_off(mut s.casts[i]) }
+        }
+    }
+    if down && !s.was_down && !s.drawing {
+        s.drawing = true
+        s.open_for = 0.0f32
+        s.empty_for = 0.0f32
+        s.hum = 0.0f32
+        s.rest = 0.0f32
+        s.guess = .None
+        s.guessed = false
+        s.line = Vec.new<[f32; 2]>()
+        s.plane = Plane.facing(along(e.pos, e.dir, ARM), [-e.dir[0u64], -e.dir[1u64], -e.dir[2u64]])
+        say("minecraft:block.amethyst_block.chime", s.plane.pos, e.dim, 0.7f32, 0.8f32)
+    }
+    s.was_down = down
+    if s.drawing {
+        if down {
+            let before: f32 = s.empty_for
+            draw(mut s, e, dt)
+            if passed(before, s.empty_for, 0.45f32) {
+                hint(s)
+            }
+        } else if s.open_for < TAP && length(s.line) < 0.25f32 {
+            if s.last is .Some(spell) {
+                echo(mut s, e, spell)
+            } else {
+                settle(mut s, e, .None, false)
+            }
+        } else {
+            settle(mut s, e, read(s.line), false)
+        }
+    }
+
+    let runes: Vec<Rune> = std.mem.replace<Vec<Rune>>(mut s.runes, Vec.new<Rune>())
+    for i in 0u64..runes.len() {
+        let r: Rune = runes[i].clone()
+        if r.spell is .Some(spell) {
+            if charge(mut s, mut r, e, spell, down, dt) {
+                cast(mut s, mut r, e, spell)
+            }
+            if r.t < GONE {
+                s.runes.push(move r)
+            }
+        } else {
+            r.t += dt
+            if r.t < FIZZLE {
+                s.runes.push(move r)
+            }
+        }
+    }
+
+    share(mut s, e, dt)
+    step_others(mut s, dt)
+
+    // Moved and never copied: a cast carries the land around it.
+    let casts: Vec<Cast> = std.mem.replace<Vec<Cast>>(mut s.casts, Vec.new<Cast>())
+    casts.reverse()
+    while casts.len() > 0u64 {
+        let c: Cast = try { casts.pop()? } catch { std.NotFound { .. } => break }
+        let before: f32 = c.t
+        c.t = before + dt
+        c.calm = s.calm
+        c.look = e.pos
+        // Not in the picture in which it is cast: that one has enough to do.
+        if before > 0.0f32 && c.cut < 0.0f32 {
+            look_at_land(mut c)
+            wave_grow(mut c)
+            look_at_floor(mut c)
+        }
+        if c.cut >= 0.0f32 {
+            // Its light goes out, and it does nothing more.
+            c.cut += dt
+            if c.cut < CUT { s.casts.push(move c) }
+            continue
+        }
+        if c.who == 0u32 {
+            c.caster = head_of(e)
+        } else if marrow.WorldRead.player_pose(c.who) is .Some((feet, _, _)) {
+            c.caster = [feet.x, feet.y + EYE, feet.z]
+        }
+        if c.spell == .Ward {
+            c.front += dt
+            // The shell steps back while its caster draws, so that one seal stands alone in view.
+            if c.who == 0u32 {
+                let want: f32 = if s.drawing || s.runes.len() > 0u64 { 1.0f32 } else { 0.0f32 }
+                c.dim_by += (want - c.dim_by) * std.f32.min(dt * 14.0f32, 1.0f32)
+            }
+        }
+        if before < c.last {
+            let box: u64 = s.outbox
+            provide { OnlyCues(box) } { work(mut c, before, s.feel) }
+        }
+        // What it leaves behind is seen a little longer.
+        if c.t < c.last + linger(c.spell, c.folded) {
+            s.casts.push(move c)
+        }
+    }
+
+    let souls: Vec<Soul> = std.mem.replace<Vec<Soul>>(mut s.souls, Vec.new<Soul>())
+    for one in souls {
+        let o: Soul = one
+        o.t += dt
+        if o.t < SOUL_TIME {
+            s.souls.push(o)
+        } else {
+            // The server has added it already; this is only when it is seen.
+            s.book.ink = std.f32.min(s.book.ink + o.ink, ink_room(s.book))
+            say("minecraft:entity.experience_orb.pickup", e.pos, e.dim, 0.25f32, 0.8f32 + 0.5f32 * chance(o.seed, 7u32))
+            say("minecraft:block.amethyst_block.chime", e.pos, e.dim, 0.5f32, 1.4f32)
+        }
+    }
+    if s.fete is .Some(_) {
+        s.fete_t += dt
+        if s.fete_t > 2.6f32 {
+            s.fete = .None
+        }
+    }
+}
+
+// Sounds that come at a time of a cast and belong to no deed.
+priv fn cast_sounds(c: Cast, before: f32) needs { Hand } {
+    if c.folded {
+        return
+    }
+    if c.spell == .Quiet {
+        if passed(before, c.t, QUIET_END - 0.35f32) {
+            say("minecraft:entity.warden.sonic_charge", c.to, c.dim, 1.0f32 + 0.5f32 * c.stage.to_f32(), 1.6f32)
+        }
+        if passed(before, c.t, QUIET_END + 0.07f32) {
+            say_big(c, c.to)
+            say("minecraft:block.beacon.power_select", c.to, c.dim, 0.8f32, 0.6f32)
+        }
+    }
+    if c.spell == .Dawn {
+        if passed(before, c.t, 0.5f32) {
+            say("minecraft:block.beacon.power_select", c.caster, c.dim, 1.4f32, 0.5f32)
+        }
+        if passed(before, c.t, DAWN_LANDS - 0.7f32) {
+            say("minecraft:entity.ender_dragon.growl", c.caster, c.dim, 0.5f32, 0.5f32)
+            say("minecraft:item.elytra.flying", c.caster, c.dim, 0.2f32, 0.5f32)
+        }
+        if passed(before, c.t, DAWN_LANDS) {
+            // The flash comes first. The sound needs its time, but never long.
+            say_big(c, c.caster)
+        }
+        if passed(before, c.t, DAWN_LANDS + 0.5f32) {
+            say("minecraft:entity.lightning_bolt.thunder", c.caster, c.dim, 3.0f32, 0.5f32)
+        }
+    }
+}
+
+priv fn paint(s: Live, e: Eye) -> Vec<marrow.Light> {
+    let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+    // Only so many lights fit in a picture, so what matters most comes first.
+    if s.drawing {
+        let n: u64 = s.line.len()
+        let tip: [f32; 2] = if n > 0u64 { s.line[n - 1u64] } else { [0.0f32, 0.0f32] }
+        let guess: Option<Spell> = .None
+        let sure: f32 = 0.0f32
+        if s.guess is .Some(m) {
+            guess = .Some(m.spell)
+            sure = part(s.rest, 0.04f32, rest_for(m.spell))
+        }
+        paint_sketch(mut out, Sketch { plane: s.plane, tip, t: s.open_for, left: s.book.ink / ink_room(s.book), guess, sure }, s.line)
+        if s.empty_for > 0.12f32 {
+            paint_known(mut out, s.plane, s.book, s.empty_for, is_free(s))
+        }
+    }
+    for r in s.runes {
+        // A leap goes right through its own rune: this close it would only be a wall.
+        let gap: [f32; 3] = between(e.pos, r.plane.pos)
+        if r.cast && dot(gap, gap) < 1.4f32 {
+            continue
+        }
+        let one: Rune = r.clone()
+        one.day = s.feel.day * s.feel.sky.to_f32() / 15.0f32
+        one.calm = s.calm
+        paint_rune(mut out, one)
+    }
+    if s.fete is .Some(f) {
+        let (spell, rank) = f
+        paint_fete(mut out, spell, s.fete_t, rank, e.pos, s.count)
+    }
+    let i: u64 = s.casts.len()
+    while i > 0u64 {
+        i -= 1u64
+        paint_cast(mut out, s.casts[i])
+    }
+    paint_others(mut out, s, e)
+    for o in s.souls {
+        paint_soul(mut out, o, [e.pos[0u64], e.pos[1u64] - 0.5, e.pos[2u64]])
+    }
+    soften(mut out, e.pos, s.calm)
+    out
+}
+
+// Everything solid. It goes to the screen before the light, which falls on it.
+priv fn build(mut out: Vec<Piece>, s: Live) {
+    let day: f32 = std.f32.max(s.feel.day * s.feel.sky.to_f32(), s.feel.lamp.to_f32() * 0.8f32) / 15.0f32
+    let i: u64 = s.casts.len()
+    while i > 0u64 {
+        i -= 1u64
+        build_cast(mut out, s.casts[i], day)
+    }
+}
+
+// Asks the engine for the shapes and the skin, again now and then until all of them are there.
+priv fn get_tools(mut s: Live) needs { marrow.Gpu } {
+    if Tools.ready(s.tools) { return }
+    if s.asked % 60u32 == 0u32 { s.tools = tools_make(s.tools) }
+    s.asked = (s.asked + 1u32) % 60000u32
+}
+
+/// Most light that one light may throw on the eye itself. Above it the whole picture goes white.
+pub const GLARE_MAX: f32 = 1.6f32
+
+/// With "reduce flashes" on.
+pub const GLARE_CALM: f32 = 0.45f32
+
+/// Keeps every light from flashing over the whole picture. What a light does to the eye falls with the
+/// square of its distance, so a far sun may stay strong while a lamp at the feet may not. `calm` is the
+/// player's setting: less light, less glow, and no air that jumps.
+pub fn soften(mut lights: [marrow.Light], eye: [f64; 3], calm: bool) {
+    let most: f32 = if calm { GLARE_CALM } else { GLARE_MAX }
+    for i in 0u64..lights.len() {
+        let l: marrow.Light = lights[i]
+        if !marrow.light_is_finite(l) {
+            // One bad number would cost the whole frame its lights.
+            lights[i] = lamp(eye, [0.0f32; 3], 0.0f32, 0.0f32, 0.0f32)
+            continue
+        }
+        if l.power > 0.0f32 {
+            let d: [f32; 3] = between(eye, l.pos)
+            let near: f32 = std.f32.max(dot(d, d), 1.0f32)
+            let room: f32 = most * (near + 4.0f32)
+            l.power = std.f32.min(l.power, room)
+            // The glow of the air is what fills the view. A very soft lamp is there for the air alone and
+            // has little light, so the same limit goes for both together.
+            l.haze = std.f32.min(l.haze, if l.soft > 40.0f32 { most * 0.04f32 * room / std.f32.max(l.power, 0.001f32) } else { most * 0.04f32 })
+        }
+        if calm {
+            l.glow = if l.shape is .Lens { l.glow * 0.3f32 } else { std.f32.min(l.glow, 1.8f32) }
+        }
+        lights[i] = l
+    }
+}
+
+/// The three parts of the mod's state. They are made together and only ever let go together, so a
+/// copy of the handles is enough, and no side waits for the other.
+@derive(Copy)
+priv struct Root {
+    /// `Live`: the client.
+    pub live: u64
+    /// `Keeper`: the server.
+    pub keep: u64
+    /// Deeds and sounds of casts, only used by the server.
+    pub out: u64
+    /// Sounds of the client's drawing, which the server plays when both are one.
+    pub notes: u64
+}
+
+// Where the state is. With `make` it is made when there is none.
+priv fn roots(make: bool) -> Option<Root> needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        if !make {
+            return .None
+        }
+        let s: Live = Live.new()
+        let notes: u64 = s.outbox
+        let r: Root = Root { live: std.hot.box_new_shared<Live>(move s), keep: std.hot.box_new_shared<Keeper>(keeper_new()), out: outbox_open(), notes }
+        marrow.Core.state_handle_set(std.hot.box_new_shared<Root>(r))
+        return .Some(r)
+    }
+    // The other side may hold it, but only for as long as it takes to copy it.
+    for _ in 0u32..4096u32 {
+        match std.hot.try_box_claim<Root>(h) {
+            .Claimed { value } => {
+                let r: Root = value
+                let _: Option<Root> = std.hot.try_box_put<Root>(h, r)
+                return .Some(r)
+            }
+            .Busy => {}
+            .Invalid => {
+                marrow.Core.state_handle_set(0u64)
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// How far the magic moves on in a picture that took `raw` seconds. The deeds are done by the clock of the server, so what
+/// is seen keeps up with it even where pictures are slow. Only a long pause does not skip the best part.
+pub fn step_of(raw: f32) -> f32 { if std.f32.is_finite(raw) { math.clamp_f32(raw, 0.0f32, 0.25f32) } else { 0.0f32 } }
+
+/// Moves the magic on by one picture and draws it.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Input, marrow.Gpu, marrow.Ui, marrow.WorldRead, marrow.Net, marrow.Save, marrow.Audio } {
+    let .Some(root) = roots(true) else { return 0u32 }
+    let h: u64 = root.live
+    match std.hot.try_box_claim<Live>(h) {
+        .Claimed { value } => {
+            let s: Live = move value
+            let raw: f32 = marrow.Core.dt()
+            let dt: f32 = step_of(raw)
+            if paused(mut s, dt) {
+                dt = 0.0f32
+            }
+            let box: u64 = s.outbox
+            provide { IntoOutbox(box) } { step(mut s, dt) }
+            s.said_t += dt
+            for a in outbox_cues(box) {
+                cue(mut s, a)
+            }
+            sing(mut s, dt)
+            let e: Eye = eye()
+            // Nothing lights up before the notice was there to read.
+            let lights: Vec<marrow.Light> = if is_dark(s.notice) { Vec.new<marrow.Light>() } else { paint(s, e) }
+            if s.calm { s.lit = rise_slowly(mut lights, e.pos, s.lit, raw_dt(raw)) }
+            let pieces: Vec<Piece> = Vec.with_capacity<Piece>(if s.casts.len() > 0u64 { 600u64 } else { 0u64 })
+            if !is_dark(s.notice) { build(mut pieces, s) }
+            get_tools(mut s)
+            let tools: Tools = s.tools
+            let _: Option<Live> = std.hot.try_box_put<Live>(h, move s)
+            if pieces.len() > 0u64 { put_pieces(pieces, e.pos, tools) }
+            if lights.len() > 0u64 {
+                marrow.Gpu.light_draw(lights)
+            }
+            lights.len().to_u32()
+        }
+        _ => 0u32,
+    }
+}
+
+priv fn raw_dt(raw: f32) -> f32 { if std.f32.is_finite(raw) { math.clamp_f32(raw, 0.0f32, 0.1f32) } else { 0.0f32 } }
+
+/// How much brighter the light at the eye may get in a second with "reduce flashes" on.
+pub const RISE_CALM: f32 = 0.5f32
+
+/// Lets all light together get brighter only slowly, however many spells there are. Gives back how much there is
+/// now, which it wants to know the next time. When it gets darker, the way up begins there again.
+pub fn rise_slowly(mut lights: [marrow.Light], eye: [f64; 3], was: f32, dt: f32) -> f32 {
+    let all: f32 = 0.0f32
+    for l in lights {
+        if l.power > 0.0f32 {
+            let d: [f32; 3] = between(eye, l.pos)
+            all += l.power / (std.f32.max(dot(d, d), 1.0f32) + 4.0f32)
+        }
+    }
+    let now: f32 = std.f32.min(all, was + RISE_CALM * dt)
+    if now < all {
+        let s: f32 = now / all
+        for i in 0u64..lights.len() {
+            if lights[i].power > 0.0f32 { lights[i].power *= s }
+        }
+    }
+    now
+}
+
+// Does what only the player notices.
+priv fn cue(mut s: Live, a: Cue) needs { marrow.Gpu } {
+    match a {
+        .Tell(text, rgb) => {
+            s.said = text.clone()
+            s.said_rgb = rgb
+            s.said_t = 0.0f32
+        }
+        .Shake(degrees, kick) => {
+            if !s.calm {
+                // Six degrees were the strongest shake of all.
+                let _: bool = marrow.Gpu.camera_impulse(math.clamp01(degrees / 6.0f32), kick, 0.0f32, 0.0f32)
+            }
+        }
+    }
+}
+
+/// Samples that wait in the stream: enough for a slow frame, too few to be heard as late.
+priv const VOICE_AHEAD: u32 = 2880u32
+
+// Gives the ink its voice. The stream is only open while there is something to hear.
+priv fn sing(mut s: Live, dt: f32) needs { marrow.Audio } {
+    let w: Wish = Wish {}
+    if s.drawing {
+        w.speed = s.pen
+        w.long = length(s.line)
+        if s.guess is .Some(m) {
+            w.sure = part(s.rest, 0.04f32, rest_for(m.spell))
+            w.note = note_of(m.spell)
+        }
+    }
+    for r in s.runes {
+        if r.held && r.spell is .Some(spell) {
+            w.note = note_of(spell)
+            w.sure = 0.5f32
+            w.charge = r.stage.to_f32()
+        }
+    }
+    let quiet: bool = !s.drawing && w.charge == 0.0f32
+    s.hushed = if quiet { s.hushed + dt } else { 0.0f32 }
+    if quiet && s.stream == 0u32 {
+        return
+    }
+    if s.hushed > 0.4f32 {
+        marrow.Audio.stream_close(s.stream)
+        s.stream = 0u32
+        s.voice = Voice {}
+        return
+    }
+    if s.stream == 0u32 {
+        s.stream = marrow.Audio.stream_open()
+        if s.stream == 0u32 {
+            return
+        }
+        let _: bool = marrow.Audio.stream_place(s.stream, marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }, 0.55f32, true)
+    }
+    let waiting: u32 = marrow.Audio.stream_queued(s.stream)
+    while waiting < VOICE_AHEAD {
+        let pcm: [i16; 480] = [0i16; 480]
+        voice_fill(mut s.voice, w, mut pcm)
+        if marrow.Audio.stream_write(s.stream, pcm) == 0u32 {
+            break
+        }
+        waiting += 480u32
+    }
+}
+
+/// Seconds that a line of text stays.
+priv const SAID_FOR: f32 = 3.6f32
+
+/// Writes what the mod has to say above the hotbar.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui } {
+    let .Some(root) = roots(false) else { return }
+    let h: u64 = root.live
+    match std.hot.try_box_claim<Live>(h) {
+        .Claimed { value } => {
+            let s: Live = move value
+            if s.fete is .Some(_) && s.title.len() > 0u64 {
+                let (wide, tall) = marrow.Ui.viewport()
+                let long: f32 = marrow.Ui.measure_text(s.title, 0u8, 2.0f32, marrow.GLYPH_FLAG_SHADOW)
+                let on: f32 = std.f32.min(part(s.fete_t, 0.05f32, 0.2f32), 1.0f32 - part(s.fete_t, 2.0f32, 2.5f32))
+                let alpha: u32 = (255.0f32 * on).to_u32()
+                if alpha > 8u32 {
+                    marrow.Ui.glyph_run("arcana.title", s.title, std.f32.floor((wide - long) * 0.5f32), std.f32.floor(tall * 0.24f32), 0u8, 2.0f32, ((s.title_rgb & 0xFF_FFFFu32) << 8u32) | alpha, marrow.GLYPH_FLAG_SHADOW)
+                }
+            }
+            if s.notice.open {
+                write_notice(s.notice)
+            } else if s.said_t < SAID_FOR && s.said.len() > 0u64 {
+                let (wide, tall) = marrow.Ui.viewport()
+                let long: f32 = marrow.Ui.measure_text(s.said, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+                let on: f32 = std.f32.min(part(s.said_t, 0.0f32, 0.12f32), 1.0f32 - part(s.said_t, SAID_FOR - 0.6f32, SAID_FOR))
+                let alpha: u32 = (255.0f32 * on).to_u32()
+                // Whole pixels only, like all text of the game.
+                if alpha > 8u32 {
+                    marrow.Ui.glyph_run("arcana.said", s.said, std.f32.floor((wide - long) * 0.5f32), std.f32.floor(tall - 72.0f32), 0u8, 1.0f32, ((s.said_rgb & 0xFF_FFFFu32) << 8u32) | alpha, marrow.GLYPH_FLAG_SHADOW)
+                }
+            }
+            let _: Option<Live> = std.hot.try_box_put<Live>(h, move s)
+        }
+        _ => {}
+    }
+}
+
+// Whether the world stands still behind a screen. Then the magic stands still too, or a spell would
+// run out while its deeds wait.
+priv fn paused(mut s: Live, dt: f32) -> bool needs { marrow.Ui } {
+    // Only where the world ticks in this process.
+    let host: bool = s.ticks > 0u32
+    let ticks: u32 = outbox_ticks(s.outbox, !host && s.greets > 2u32)
+    s.still = if ticks == s.ticks { s.still + dt } else { 0.0f32 }
+    s.ticks = ticks
+    host && s.still > 0.12f32 && marrow.Ui.gui_screen_open()
+}
+
+/// Another world has another book.
+pub fn on_world_load() needs { marrow.Core } {
+    forget()
+}
+
+/// Lets everything go when the mod is unloaded, with the books written down first.
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    keep_all()
+    forget()
+}
+
+priv fn forget() needs { marrow.Core } {
+    let .Some(r) = roots(false) else { return }
+    let h: u64 = marrow.Core.state_handle_get()
+    marrow.Core.state_handle_set(0u64)
+    let _: bool = std.hot.try_box_drop<Outbox>(r.out)
+    let _: bool = std.hot.try_box_drop<Outbox>(r.notes)
+    let _: bool = std.hot.try_box_drop<Keeper>(r.keep)
+    let _: bool = std.hot.try_box_drop<Live>(r.live)
+    let _: bool = std.hot.try_box_drop<Root>(h)
+}

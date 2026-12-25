@@ -1,0 +1,461 @@
+namespace arcana
+
+// What a rune looks like while it is drawn, while it locks and charges, and when it goes.
+//
+// Everything here only makes lights from a time, so the same time always gives the same picture.
+
+/// Seconds that the ink takes to jump onto the perfect rune.
+pub const SNAP: f32 = 0.12f32
+
+/// When the rings have closed around the rune. A rune that is held waits here.
+pub const RINGS: f32 = 0.30f32
+
+/// When the spell leaves the rune.
+pub const LOCK: f32 = 0.38f32
+
+/// When the last of the rune is gone.
+pub const GONE: f32 = 0.56f32
+
+/// Seconds that the seal stands as one solid thing before it falls into its spell.
+priv const BEAT: f32 = 0.05f32
+
+/// Seconds that a rune takes to fall apart when it means nothing.
+pub const FIZZLE: f32 = 0.42f32
+
+/// Seconds of holding after which each stage is full.
+pub const CHARGE: [f32; 4] = [0.0f32, 0.55f32, 1.45f32, 2.8f32]
+
+/// Radius of the ring that a rune is drawn in, in blocks.
+pub const SIZE: f32 = 0.95f32
+
+/// Half of one block pixel: a line of this width is one pixel wide.
+pub const HAIR: f32 = 0.034f32
+
+/// The colors of a spell as they are seen, `0xRRGGBB`: hot, its own, and cold.
+pub fn tones(spell: Spell) -> [u32; 3] {
+    match spell {
+        .Lance => [0xDFFB_FFu32, 0x4FC3_FFu32, 0x173A_8Cu32],
+        .Quiet => [0xE2B8_FFu32, 0xA03C_FFu32, 0x3A14_7Au32],
+        .Ward => [0xFFE8_BCu32, 0xFFA2_38u32, 0x9A4E_14u32],
+        .Cinder => [0xFFE2_9Au32, 0xFF7A_22u32, 0x8E17_12u32],
+        .Sky => [0xE8FF_F4u32, 0x58E6_B4u32, 0x1360_66u32],
+        .Storm => [0xF4F0_FFu32, 0x8C96_FFu32, 0x2E2A_9Eu32],
+        .Dawn => [0xFFF6_D8u32, 0xFFC2_4Au32, 0xC23A_1Cu32],
+    }
+}
+
+/// The colors of a spell, for light.
+pub fn ramp(spell: Spell) -> Ramp {
+    let t: [u32; 3] = tones(spell)
+    Ramp { hot: color(t[0u64]), main: color(t[1u64]), deep: color(t[2u64]) }
+}
+
+/// Ink before it means anything.
+pub fn ink() -> Ramp {
+    Ramp { hot: color(0xFFF7_E8u32), main: color(0xBFC4_F0u32), deep: color(0x4A4F_8Au32) }
+}
+
+priv fn between_ramps(a: Ramp, b: Ramp, t: f32) -> Ramp {
+    Ramp { hot: mix(a.hot, b.hot, t), main: mix(a.main, b.main, t), deep: mix(a.deep, b.deep, t) }
+}
+
+/// A rune that was drawn.
+pub struct Rune {
+    /// Where it hangs.
+    pub plane: Plane
+    /// The spell in it, or `.None` when it fizzles.
+    pub spell: Option<Spell>
+    /// Seconds since it was read. It stands still while the rune is held.
+    pub t: f32
+    /// How well it was drawn, `0..1`.
+    pub strength: f32
+    /// The ink as it was drawn.
+    pub drawn: Vec<[f32; 2]>
+    /// Where the ink belongs.
+    pub ideal: Vec<[f32; 2]>
+    /// The middle of the ring that it was drawn in.
+    pub ring: [f32; 2]
+    /// Makes its small marks its own.
+    pub seed: u32
+    /// Whether its spell has left.
+    pub cast: bool
+    /// Whether the key is still down.
+    pub held: bool = false
+    /// Seconds that it was charged.
+    pub wait: f32 = 0.0f32
+    /// Seconds since its last stage was full.
+    pub pulse: f32 = 9.0f32
+    /// The stage that is full.
+    pub stage: u32 = 1u32
+    /// The highest stage that it can get to.
+    pub room: u32 = 1u32
+    /// Whether the player sneaks: the other form of the spell.
+    pub folded: bool = false
+    /// How hard its spell hits.
+    pub power: f32 = 1.0f32
+    /// Good runes in a row, this one included.
+    pub streak: u32 = 0u32
+    /// How bright the sky behind it is, `0..1`.
+    pub day: f32 = 0.0f32
+    /// Ink left after it is cast, as a part of all there is room for.
+    pub left: f32 = 1.0f32
+    /// How unlike the perfect rune it was drawn.
+    pub miss: f32 = 0.0f32
+    /// Whether the player who sees it wants fewer flashes.
+    pub calm: bool = false
+}
+
+priv fn polar(r: f32, a: f32) -> [f32; 2] {
+    [r * std.f32.cos(a), r * std.f32.sin(a)]
+}
+
+// The rune of a spell, small, around the point `mid` of the plane.
+priv fn glyph(mut out: Vec<marrow.Light>, p: Plane, spell: Spell, mid: [f32; 2], size: f32, width: f32, c: [f32; 3], glow: f32, fade: f32) {
+    if spell == .Ward {
+        out.push(ring(Plane { pos: Plane.at(p, mid), right: p.right, up: p.up, normal: p.normal }, size * 0.9f32, 0.0f32, TAU, width, c, glow, fade))
+        return
+    }
+    let all: Vec<[f32; 2]> = outline(spell)
+    let step: u64 = if spell == .Quiet { 12u64 } else { 1u64 }
+    let i: u64 = step
+    while i < all.len() {
+        let a: [f32; 2] = all[i - step]
+        let b: [f32; 2] = all[i]
+        out.push(line(p, [mid[0u64] + a[0u64] * size, mid[1u64] + a[1u64] * size], [mid[0u64] + b[0u64] * size, mid[1u64] + b[1u64] * size], width, c, glow, fade))
+        i += step
+    }
+}
+
+/// A ring that waits for ink.
+pub struct Sketch {
+    /// The plane that the pen is on.
+    pub plane: Plane
+    /// Where the pen is now.
+    pub tip: [f32; 2]
+    /// Seconds since it opened.
+    pub t: f32
+    /// Ink left, `0..1`.
+    pub left: f32
+    /// The rune that the ink looks like so far.
+    pub guess: Option<Spell>
+    /// How sure that is, `0..1`; at `1` it locks.
+    pub sure: f32
+}
+
+/// Paints the ring that waits for ink, and the ink in it.
+pub fn paint_sketch(mut out: Vec<marrow.Light>, s: Sketch, line_in: [[f32; 2]]) {
+    let p: Plane = s.plane
+    let t: f32 = s.t
+    let c: Ramp = if s.guess is .Some(spell) { between_ramps(ink(), ramp(spell), s.sure) } else { ink() }
+    let open: f32 = ease_out(t / 0.14f32)
+
+    // The ring opens from the top, both ways at once. It is as bright as there is ink left.
+    out.push(ring(p, SIZE, TAU * 0.25f32 - TAU * 0.5f32 * open, TAU * open, HAIR, c.deep, 0.9f32, 0.0f32))
+    let full: f32 = open * math.clamp01(s.left)
+    if full > 0.005f32 {
+        let low: f32 = part(s.left, 0.30f32, 0.12f32)
+        let blink: f32 = 1.0f32 - 0.5f32 * low * (0.5f32 + 0.5f32 * std.f32.sin(t * 9.0f32))
+        out.push(ring(p, SIZE + 0.07f32, TAU * 0.25f32 - TAU * full, TAU * full, HAIR, mix(ink().main, color(0xFF6A_4Au32), low), 1.9f32 * blink, 0.0f32))
+    }
+    for i in 0u32..12u32 {
+        let late: f32 = part(t, 0.04f32 + 0.010f32 * i.to_f32(), 0.14f32 + 0.010f32 * i.to_f32())
+        if late > 0.0f32 {
+            let a: f32 = TAU * (0.25f32 - i.to_f32() / 12.0f32)
+            let r: f32 = SIZE + 0.11f32 + 0.05f32 * ease_back(late)
+            out.push(line(p, polar(SIZE + 0.12f32, a), polar(r, a), HAIR, c.deep, 0.8f32, 0.0f32))
+        }
+    }
+
+    // Fresh ink is hot and thick, old ink settles. When it knows what it is, all of it wakes up.
+    let n: u64 = line_in.len()
+    if n >= 2u64 {
+        let step: u64 = 1u64 + (n - 2u64) / 72u64
+        let i: u64 = n - 1u64
+        let from_tip: f32 = 0.0f32
+        while i > 0u64 {
+            let k: u64 = if i > step { i - step } else { 0u64 }
+            let heat: f32 = std.f32.max(std.f32.exp(-from_tip * 2.2f32), 0.55f32 * s.sure)
+            out.push(line(p, line_in[k], line_in[i], HAIR + 0.022f32 * heat, mix(c.main, c.hot, heat), 1.5f32 + 3.2f32 * heat, 0.0f32))
+            from_tip += far(line_in[k], line_in[i])
+            i = k
+        }
+    }
+
+    // The pen lights the hand's side of the world, and more ink gives more light.
+    let pen: marrow.Light = ball(along(Plane.at(p, s.tip), p.normal, 0.06f32), 0.075f32, c.hot, 4.5f32)
+    pen.power = (0.55f32 + 0.25f32 * std.f32.min(length(line_in), 5.0f32)) * open
+    pen.reach = 9.0f32
+    pen.haze = 0.05f32
+    pen.soft = 0.12f32
+    out.push(pen)
+}
+
+/// Paints the runes that the player knows around the empty ring, and the next one dimly.
+/// `t` is how long the ring has been empty.
+pub fn paint_known(mut out: Vec<marrow.Light>, p: Plane, b: Book, t: f32, creative: bool) {
+    let next: Option<Spell> = next_rune(b)
+    let i: u32 = 0u32
+    for spell in PATH {
+        let on: f32 = part(t, 0.12f32 + 0.05f32 * i.to_f32(), 0.30f32 + 0.05f32 * i.to_f32())
+        let a: f32 = TAU * (0.25f32 - i.to_f32() / 7.0f32)
+        i += 1u32
+        let k: u64 = page(spell)
+        let rank: u32 = b.rank[k]
+        let coming: bool = if next is .Some(s) { s == spell } else { false }
+        if on <= 0.0f32 || (rank == 0u32 && !coming && !creative) {
+            continue
+        }
+        let c: Ramp = ramp(spell)
+        let mid: [f32; 2] = polar(1.30f32 - 0.06f32 * (1.0f32 - ease_back(on)), a)
+        if rank == 0u32 && !creative {
+            // It only breathes: something is still missing.
+            let breath: f32 = 0.35f32 + 0.25f32 * std.f32.sin(t * 2.6f32)
+            glyph(mut out, p, spell, mid, 0.11f32, HAIR * 0.6f32, c.deep, on * breath, 0.35f32)
+            continue
+        }
+        glyph(mut out, p, spell, mid, 0.11f32, HAIR * 0.6f32, c.main, 2.1f32 * on, 0.0f32)
+        let around: Plane = Plane { pos: Plane.at(p, mid), right: p.right, up: p.up, normal: p.normal }
+        // How full its rank is, and a dot for each rank.
+        let full: f32 = if is_ripe(b, spell) || rank >= RANKS { 1.0f32 } else { b.mastery[k] / mastery_full(rank) }
+        let ripe: f32 = if is_ripe(b, spell) { 1.5f32 + 1.2f32 * std.f32.sin(t * 6.0f32) } else { 0.0f32 }
+        if full > 0.02f32 {
+            out.push(ring(around, 0.18f32, TAU * 0.25f32 - TAU * full * on, TAU * full * on, HAIR * 0.5f32, c.main, 1.0f32 + ripe, 0.0f32))
+        }
+        for d in 0u32..rank {
+            let da: f32 = a + 0.055f32 * (d.to_f32() - (rank.to_f32() - 1.0f32) * 0.5f32)
+            out.push(line(p, polar(1.51f32, da), polar(1.53f32, da), HAIR * 0.7f32, c.hot, 2.0f32 * on, 0.0f32))
+        }
+    }
+}
+
+/// Paints a rune that was read.
+pub fn paint_rune(mut out: Vec<marrow.Light>, r: Rune) {
+    match r.spell {
+        .Some(spell) => paint_locked(mut out, r, spell),
+        .None => paint_fizzle(mut out, r),
+    }
+}
+
+priv fn paint_fizzle(mut out: Vec<marrow.Light>, r: Rune) {
+    // The ink gives up: it sags, cools down and comes apart, and one last spark falls out of it.
+    let c: Ramp = ink()
+    let t: f32 = r.t / FIZZLE
+    if t >= 1.0f32 || r.drawn.len() < 2u64 {
+        return
+    }
+    let sag: f32 = 0.55f32 * t * t
+    for i in 1u64..r.drawn.len() {
+        let late: f32 = chance(r.seed, i.to_u32())
+        let a: [f32; 2] = r.drawn[i - 1u64]
+        let b: [f32; 2] = r.drawn[i]
+        let y: f32 = sag * (0.4f32 + late)
+        out.push(line(r.plane, [a[0u64], a[1u64] - y], [b[0u64], b[1u64] - y], HAIR, cool(c, 0.4f32 + t), 1.8f32 * (1.0f32 - t), part(t, 0.1f32 + 0.3f32 * late, 1.0f32)))
+    }
+    out.push(ring(r.plane, SIZE - 0.10f32 * t, 0.0f32, TAU, HAIR, c.deep, 0.8f32 * (1.0f32 - t), t))
+    out.push(lamp(along(r.plane.pos, r.plane.normal, 0.1f32), c.main, 1.2f32 * (1.0f32 - t) * (1.0f32 - t), 7.0f32, 0.05f32))
+}
+
+/// Radius of the ring of each stage.
+pub const STAGE_RING: [f32; 4] = [0.95f32, 1.32f32, 1.62f32, 2.02f32]
+
+// Charging builds the seal, and each stage has its own part of it:
+//   II   a second outline, turned to lie exactly between the points of the first
+//   III  the pen goes around the first once more, and its line is twice as thick
+//   IV   one heavy crown around it all; the outline between fades, so the full seal is the clearest
+// A part comes in crooked and falls into place with a click. After that nothing turns.
+priv fn paint_stages(mut out: Vec<marrow.Light>, r: Rune, spell: Spell, base: Plane, grow: f32, glow: f32, fade: f32) {
+    let c: Ramp = by_day(ramp(spell), r.day)
+    let edge: f32 = by_light(0.7f32 + 1.4f32 * r.day, r.day)
+    let crowned: f32 = if r.stage >= 4u32 { ease_out(part(r.wait, CHARGE[3u64], CHARGE[3u64] + 0.25f32)) } else { 0.0f32 }
+    for k in 2u32..5u32 {
+        if k > r.room {
+            break
+        }
+        let i: u64 = (k - 1u32).to_u64()
+        let q: f32 = part(r.wait, CHARGE[i - 1u64], CHARGE[i])
+        if q <= 0.0f32 {
+            break
+        }
+        let shut: bool = r.stage >= k
+        if (!shut && !r.held) || fade >= 1.0f32 {
+            // Let go before it closed: it falls off.
+            break
+        }
+        let own: f32 = std.f32.max(r.wait - CHARGE[i], 0.0f32)
+        let kick: f32 = if r.stage == k && !r.calm { std.f32.exp(-r.pulse * 11.0f32) } else { 0.0f32 }
+        // Crooked and too large until it shuts, then home with a little too much swing.
+        let home: f32 = if shut { ease_back(own / 0.14f32) } else { 0.0f32 }
+        let size: f32 = STAGE_RING[i] * grow * (1.0f32 + 0.10f32 * (1.0f32 - home))
+        let rest: f32 = if k == 2u32 { half_step(spell) } else { 0.0f32 }
+        let off: f32 = if half_step(spell) > 0.0f32 { 0.22f32 } else { 0.0f32 }
+        let p: Plane = Plane.turned(base, turn_folded(r) + rest + off * (1.0f32 - home), -0.05f32 * k.to_f32())
+        let tone: [f32; 3] = mix(c.main, c.hot, 0.6f32 * kick)
+        let tip: [f32; 2] = [0.0f32, 0.0f32]
+        if k == 2u32 {
+            let calm: f32 = 1.0f32 - crowned
+            if calm > 0.02f32 {
+                tip = paint_ring_of(mut out, p, r, spell, size, q, HAIR, tone, (glow * 0.8f32 + 1.4f32 * kick) * calm, edge * calm, std.f32.max(fade, crowned * 0.8f32))
+            }
+        } else if k == 3u32 {
+            tip = paint_ring_of(mut out, Plane.turned(base, turn_folded(r), 0.0f32), r, spell, SIZE * grow, q, HAIR * 2.0f32, tone, glow * 1.1f32 + 1.4f32 * kick, edge, fade)
+        } else {
+            tip = paint_ring_of(mut out, p, r, spell, size, q, HAIR * 2.0f32, tone, glow * 1.15f32 + 1.4f32 * kick, edge * 1.3f32, fade)
+        }
+        if !shut {
+            // The end of the line runs like a welding spark.
+            let spark: marrow.Light = ball(Plane.at(p, tip), 0.06f32, c.hot, if r.calm { 1.2f32 } else { 3.0f32 })
+            if !r.calm {
+                spark.power = 0.2f32 + 0.12f32 * k.to_f32()
+                spark.reach = 6.0f32
+            }
+            out.push(spark)
+            break
+        }
+    }
+}
+
+// The folded form of a seal stands on its head.
+priv fn turn_folded(r: Rune) -> f32 { if r.folded { TAU * 0.5f32 } else { 0.0f32 } }
+
+// The outline of a seal. Static has a plain ring around its bolt, so that nobody takes it for a Stormcall.
+priv fn paint_ring_of(mut out: Vec<marrow.Light>, p: Plane, r: Rune, spell: Spell, size: f32, on: f32, width: f32, c: [f32; 3], glow: f32, dark: f32, fade: f32) -> [f32; 2] {
+    if spell != .Storm || !r.folded { return paint_outline(mut out, p, spell, size, on, width, c, glow, dark, fade) }
+    if dark > 0.0f32 { out.push(ring(p, size, TAU * 0.25f32, TAU * on, edge_of(width), [0.0f32; 3], -1.2f32 * dark, fade)) }
+    out.push(ring(p, size, TAU * 0.25f32, TAU * on, width, c, glow, fade))
+    polar(size, TAU * (0.25f32 + on))
+}
+
+/// Below this much daylight a dark edge is a black line on a black sky.
+priv const NIGHT: f32 = 0.12f32
+
+// How strong a dark edge is by the light behind it: at night nobody sees it, but it costs the same.
+priv fn by_light(edge: f32, day: f32) -> f32 {
+    if day > NIGHT { edge } else { 0.0f32 }
+}
+
+// Colors for a bright sky behind them: deeper, or the blue shines through and all of them go lilac.
+priv fn by_day(c: Ramp, day: f32) -> Ramp {
+    Ramp { hot: mix(c.hot, c.main, 0.55f32 * day), main: mix(c.main, c.deep, 0.22f32 * day), deep: c.deep }
+}
+
+// Where the point `i` of the ink is, `snap` of the way to where it belongs.
+priv fn inked(r: Rune, i: u64, snap: f32, size: f32) -> [f32; 2] {
+    let a: [f32; 2] = r.drawn[i]
+    let b: [f32; 2] = r.ideal[i]
+    [math.lerp(a[0u64], b[0u64], snap) * size, math.lerp(a[1u64], b[1u64], snap) * size]
+}
+
+priv fn paint_locked(mut out: Vec<marrow.Light>, r: Rune, spell: Spell) {
+    let t: f32 = r.t
+    if t >= GONE {
+        return
+    }
+    let c: Ramp = by_day(ramp(spell), r.day)
+    let p: Plane = r.plane
+    let stage: f32 = r.stage.to_f32()
+
+    // 1. The ink jumps onto the perfect rune and takes the color of the spell.
+    // 2. The rings close and the rune shrinks into them.
+    // 3. All of it stops with a flash. While it is held, more rings close around it.
+    // 4. It lets the spell go.
+    let snap: f32 = ease_back(t / SNAP)
+    let close: f32 = part(t, SNAP * 0.5f32, RINGS)
+    let shrink: f32 = math.lerp(1.0f32, 0.46f32, ease_out(part(t, SNAP, RINGS)))
+    let flash: f32 = if t >= RINGS && !r.calm { std.f32.exp(-r.pulse * 14.0f32) } else { 0.0f32 }
+    let leave: f32 = part(t, LOCK, GONE)
+    let go: f32 = if t >= LOCK && !r.calm { std.f32.exp(-(t - LOCK) * 16.0f32) } else { 0.0f32 }
+    let grow: f32 = 1.0f32 + 0.03f32 * flash
+    let fade: f32 = leave * leave
+    let warm: f32 = part(t, 0.0f32, SNAP)
+    // A held rune breathes, faster the more is in it.
+    let breath: f32 = 0.22f32 * std.f32.sin(r.wait * (2.0f32 + 0.6f32 * stage)) * part(r.wait, 0.1f32, 0.4f32) * (if r.calm { 0.4f32 } else { 1.0f32 })
+    // Two dark frames come before it shuts, and before it lets go: a flash needs something to beat.
+    let hush: f32 = if r.calm { 0.0f32 } else { 1.0f32 } * part(t, RINGS - 0.07f32, RINGS - 0.02f32) * (1.0f32 - part(t, RINGS - 0.005f32, RINGS + 0.005f32))
+    let glow: f32 = (1.7f32 + 1.7f32 * flash + 1.9f32 * go + 0.4f32 * ease_in(close) + breath) * (1.0f32 - 0.5f32 * leave) * (1.0f32 - 0.4f32 * hush)
+    let sigil: [f32; 3] = mix(mix(ink().hot, c.main, warm), c.hot, math.clamp01(0.35f32 * flash + 0.35f32 * close + 0.4f32 * go))
+
+    // The ring that was drawn in lets go of the ink.
+    let old: f32 = part(t, 0.0f32, SNAP)
+    if old < 1.0f32 {
+        let around: Plane = Plane { pos: Plane.at(p, r.ring), right: p.right, up: p.up, normal: p.normal }
+        out.push(ring(around, SIZE + 0.12f32 * old, 0.0f32, TAU, HAIR, ink().deep, 0.9f32 * (1.0f32 - old), old))
+    }
+    let last: [f32; 2] = [0.0f32, 0.0f32]
+    let settled: bool = t >= SNAP
+    // A Z is how it is drawn, a bolt is what it means.
+    let bolt: f32 = if spell == .Storm { part(t, SNAP, RINGS) } else { 0.0f32 }
+    if bolt > 0.0f32 && t < LOCK {
+        paint_bolt(mut out, p, 0.52f32 * grow, bolt, sigil, glow, by_light(0.9f32 + 1.4f32 * r.day, r.day), 0.0f32)
+    }
+    let shown: u64 = if t >= LOCK || bolt >= 0.6f32 { 0u64 } else { r.ideal.len() }
+    if spell == .Quiet && shown > 8u64 {
+        // The spiral lets go of its inner turn: this small, two turns are only noise.
+        shown -= (0.5f32 * close * shown.to_f32()).to_u64()
+    }
+    for i in 0u64..shown {
+        let next: [f32; 2] = inked(r, i, snap, shrink * grow)
+        if i == 0u64 {
+            last = next
+            continue
+        }
+        // Straight parts are one stroke as soon as the ink lies still.
+        if settled && i + 1u64 < shown {
+            let after: [f32; 2] = inked(r, i + 1u64, snap, shrink * grow)
+            let a: [f32; 2] = [next[0u64] - last[0u64], next[1u64] - last[1u64]]
+            let b: [f32; 2] = [after[0u64] - next[0u64], after[1u64] - next[1u64]]
+            let bend: f32 = std.f32.abs(a[0u64] * b[1u64] - a[1u64] * b[0u64])
+            if bend < 0.22f32 * far(last, next) * far(next, after) && a[0u64] * b[0u64] + a[1u64] * b[1u64] > 0.0f32 {
+                continue
+            }
+        }
+        if settled && r.day > NIGHT {
+            out.push(line(p, last, next, edge_of(HAIR), [0.0f32; 3], -1.0f32 - 1.6f32 * r.day, fade))
+        }
+        out.push(line(p, last, next, HAIR, sigil, glow * 1.15f32, fade))
+        last = next
+    }
+    if close <= 0.0f32 {
+        return
+    }
+
+    // The seal is drawn around the rune in one go, a little too large, and drops into place.
+    let drop: f32 = 1.0f32 + 0.22f32 * (1.0f32 - ease_back(part(t, SNAP * 0.5f32, RINGS + 0.05f32)))
+    let size: f32 = SIZE * grow * drop
+    let base: Plane = Plane.turned(p, turn_of(spell, r.ideal), 0.0f32)
+    let on: f32 = ease_out(close)
+    let edge: [f32; 3] = mix(c.main, c.hot, 0.6f32 * std.f32.max(flash, go))
+    let edge_dark: f32 = by_light((1.1f32 + 1.5f32 * r.day) * close, r.day)
+    let heavy: f32 = if r.stage >= 3u32 { HAIR * 2.0f32 } else { HAIR }
+    if t < LOCK {
+        let _: [f32; 2] = paint_ring_of(mut out, Plane.turned(base, turn_folded(r), 0.0f32), r, spell, size, on, heavy, edge, glow, edge_dark, fade)
+    } else {
+        // One beat in a line twice as heavy, then all of it falls forward into the spell, and the eye follows. It is
+        // never filled: at night that is a white blot over the place where the spell begins. Wings beat once on the way.
+        let beat: f32 = t - LOCK
+        let sink: f32 = part(beat, BEAT, GONE - LOCK)
+        let small: f32 = 1.0f32 - sink * sink
+        let full_size: f32 = size * small * (if r.stage >= 4u32 { 1.5f32 } else { 1.0f32 + 0.12f32 * (stage - 1.0f32) })
+        let into: Plane = Plane { pos: along(base.pos, base.normal, -1.4f32 * sink * sink), right: base.right, up: base.up, normal: base.normal }
+        let tone: [f32; 3] = mix(c.main, c.hot, 0.25f32 * std.f32.exp(-beat * 30.0f32) + 0.6f32 * sink)
+        if spell == .Sky {
+            let fold: f32 = 1.25f32 * ease_out(beat / 0.15f32)
+            paint_wings(mut out, into, full_size * 1.1f32, fold, heavy * 1.5f32, tone, 2.0f32 + sink, edge_dark, 0.0f32)
+        } else {
+            let _: [f32; 2] = paint_ring_of(mut out, Plane.turned(into, turn_folded(r), 0.0f32), r, spell, full_size, 1.0f32, HAIR * 2.0f32 * (1.0f32 - 0.5f32 * sink), tone, 2.0f32 + sink, edge_dark, 0.0f32)
+        }
+    }
+    // The seal is what lights the world. More is in it with every stage. Its light falls slower than the flash of its
+    // lines, so that a stage is one swell on the ground and the next one does not begin in the dark.
+    let bloom: f32 = if t >= RINGS && !r.calm { std.f32.exp(-r.pulse * 3.5f32) } else { 0.0f32 }
+    let full: f32 = 1.2f32 * close + 0.9f32 * (stage - 1.0f32) * stage
+    let strong: f32 = (full * (1.0f32 - 0.4f32 * hush) + 2.0f32 * bloom * stage + 5.0f32 * go * stage) * (1.0f32 - leave) * (0.6f32 + 0.4f32 * r.strength)
+    let tone: [f32; 3] = mix(c.main, c.hot, 0.35f32 * std.f32.max(flash, go))
+    out.push(lamp(along(p.pos, p.normal, 0.08f32), tone, strong, 9.0f32 + 3.0f32 * stage, if t < LOCK { 0.02f32 } else { 0.0f32 }))
+    if r.held && r.left < 1.0f32 && r.left > 0.0f32 {
+        // What will be left of the ink.
+        out.push(ring(p, 1.62f32 * grow, TAU * (0.25f32 - r.left * 0.25f32) - TAU * 0.125f32, TAU * 0.25f32 * r.left, HAIR, ink().main, 1.0f32, 0.0f32))
+    }
+    if t < LOCK {
+        paint_stages(mut out, r, spell, base, grow, glow, fade)
+    }
+}

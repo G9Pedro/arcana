@@ -1,0 +1,1826 @@
+namespace arcana
+
+// A drawing of `spell` by a hand that shakes by `shake` blocks, turned by `turn`.
+priv fn hand(spell: Spell, turn: f32, size: f32, shake: f32, seed: u32) -> Vec<[f32; 2]> {
+    let out: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let c: f32 = std.f32.cos(turn) * size
+    let s: f32 = std.f32.sin(turn) * size
+    let k: u32 = 0u32
+    for p in cut(outline(spell)) {
+        let x: f32 = p[0u64] + shake * 2.0f32 * (chance(seed, k) - 0.5f32)
+        let y: f32 = p[1u64] + shake * 2.0f32 * (chance(seed, k + 500u32) - 0.5f32)
+        out.push([x * c - y * s + 0.2f32, x * s + y * c - 0.1f32])
+        k += 1u32
+    }
+    out
+}
+
+test "a shaky drawing in any direction and size is still its own rune" {
+    for spell in SPELLS {
+        for seed in 0u32..24u32 {
+            let line_in: Vec<[f32; 2]> = hand(spell, 0.7f32 * seed.to_f32(), 0.3f32 + 0.05f32 * seed.to_f32(), 0.07f32, seed)
+            let .Some(m) = read(line_in) else {
+                assert false
+                return
+            }
+            assert m.spell == spell
+            assert m.miss < LOOSE
+            assert m.ideal.len() == POINTS
+        }
+    }
+}
+
+test "a perfect rune stays where it was drawn" {
+    let line_in: Vec<[f32; 2]> = hand(.Cinder, 1.1f32, 0.8f32, 0.0f32, 1u32)
+    let .Some(m) = read(line_in) else {
+        assert false
+        return
+    }
+    assert m.miss < 0.03f32
+    let was: Vec<[f32; 2]> = cut(line_in)
+    for i in 0u64..POINTS {
+        assert far(was[i], m.ideal[i]) < 0.04f32
+    }
+}
+
+test "the way to where the rune starts does not count" {
+    for spell in SPELLS {
+        let from_middle: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+        from_middle.push([0.0f32, 0.0f32])
+        for p in cut(outline(spell)) {
+            from_middle.push([p[0u64] * 0.8f32, p[1u64] * 0.8f32])
+        }
+        let .Some(m) = read(from_middle) else {
+            assert false
+            return
+        }
+        assert m.spell == spell
+        assert m.miss < CLEAN
+    }
+}
+
+test "a scribble is no rune" {
+    let out: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    for i in 0u32..160u32 {
+        let t: f32 = i.to_f32() / 160.0f32
+        out.push([std.f32.sin(t * 19.0f32), 0.7f32 * std.f32.cos(t * 31.0f32)])
+    }
+    let .Some(m) = read(out) else {
+        assert false
+        return
+    }
+    assert m.miss > LOOSE
+}
+
+test "the pen is where the eye looks" {
+    let dir: [f32; 3] = look_dir(30.0f32, 12.0f32)
+    let p: Plane = Plane.facing(along([10.0, 70.0, -4.0], dir, ARM), [-dir[0u64], -dir[1u64], -dir[2u64]])
+    let .Some(mid) = Plane.under(p, [10.0, 70.0, -4.0], dir) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(mid[0u64]) < 1.0e-4f32 && std.f32.abs(mid[1u64]) < 1.0e-4f32
+    // Turning to the right moves the pen to the right, and looking up moves it up.
+    let .Some(q) = Plane.under(p, [10.0, 70.0, -4.0], look_dir(40.0f32, 2.0f32)) else {
+        assert false
+        return
+    }
+    assert q[0u64] > 0.2f32 && q[1u64] > 0.2f32
+}
+
+// A cast of everything there is, over a floor of fire.
+priv fn some_cast(spell: Spell, folded: bool, stage: u32) -> Cast {
+    let ground: Vec<([f64; 3], f32)> = Vec.new<([f64; 3], f32)>()
+    for i in 0u32..33u32 {
+        ground.push(([i.to_f32().to_f64(), 64.0, 3.0], 2.4f32 + 0.3f32 * i.to_f32()))
+    }
+    Cast {
+        spell, folded, stage, last: life(spell, folded, stage), from: [0.0, 66.0, 0.0], to: [0.0, 65.0, 9.0], normal: [0.0f32, 0.0f32, -1.0f32]
+        hit: true, seed: 4u32, ground, spots: Vec.new<Spot>(), caster: [0.0, 66.0, -2.0], look: [6.0, 67.0, -4.0]
+    }
+}
+
+test "no spell paints more lights than one frame holds, or a light that is not a number" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    let box: u64 = outbox_open()
+    defer { let _: bool = std.hot.try_box_drop<Outbox>(box) }
+    let feel: Feel = Feel.none()
+    feel.foes.push([1.0, 65.0, 8.0])
+    for spell in SPELLS {
+        for stage in 1u32..5u32 {
+            for folded in [false, true] {
+                let c: Cast = some_cast(spell, folded, stage)
+                while c.t < c.last {
+                    let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+                    paint_cast(mut out, c)
+                    assert out.len() <= marrow.LIGHTS_MAX.to_u64()
+                    // What the wire refuses would drop the whole frame.
+                    for l in out { assert marrow.light_is_finite(l) }
+                    let before: f32 = c.t
+                    c.t = c.t + 0.09f32
+                    provide { marrow.SimHost(sim), ForPlayer(box, true, true) } { work(mut c, before, feel) }
+                    provide { marrow.SimHost(sim) } { outbox_empty(box, ME) }
+                }
+            }
+        }
+    }
+}
+
+// What all spells ask the engine for: how many digs, and how many other deeds.
+priv fn deeds_of_all(digs: bool) -> (u64, u64) {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    let box: u64 = outbox_open()
+    defer { let _: bool = std.hot.try_box_drop<Outbox>(box) }
+    let feel: Feel = Feel.none()
+    feel.foes.push([1.0, 65.0, 8.0])
+    let dug: u64 = 0u64
+    let other: u64 = 0u64
+    for spell in SPELLS {
+        for stage in 1u32..5u32 {
+            for folded in [false, true] {
+                let c: Cast = some_cast(spell, folded, stage)
+                provide { marrow.SimHost(sim), ForPlayer(box, true, digs) } { begin(c, [0.0f32, 0.0f32, 1.0f32]) }
+                while c.t < c.last {
+                    let before: f32 = c.t
+                    c.t = before + TICK
+                    // It comes down again, so that a landing is among them.
+                    feel.ground = c.t > 1.0f32
+                    provide { marrow.SimHost(sim), ForPlayer(box, true, digs) } { work(mut c, before, feel) }
+                    match std.hot.try_box_claim<Outbox>(box) {
+                        .Claimed { value } => {
+                            let b: Outbox = move value
+                            for a in b.acts { if a.kind == marrow.ACT_DIG { dug += 1u64 } else { other += 1u64 } }
+                            b.acts.clear()
+                            b.notes.clear()
+                            let _: Option<Outbox> = std.hot.try_box_put<Outbox>(box, move b)
+                        }
+                        _ => assert false,
+                    }
+                }
+            }
+        }
+    }
+    (dug, other)
+}
+
+// Where a thing on flat ground is after an Undertow, one that lies `x` and `z` from the feet of the caster. The engine's
+// strikes and the game's falling things, worked out by hand. `late`: the engine does what a tick asks for only in the next one.
+priv fn thing_after(stage: u32, x: f64, z: f64, late: bool) -> ([f64; 3], bool) {
+    let box: u64 = outbox_open()
+    defer { let _: bool = std.hot.try_box_drop<Outbox>(box) }
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    let c: Cast = some_cast(.Quiet, true, stage)
+    c.caster = [0.0, 1.62, 0.0]
+    let at: [f64; 3] = [x, 0.0, z]
+    let v: [f64; 3] = [0.0; 3]
+    let taken: bool = false
+    let waits: Vec<marrow.Act> = Vec.new<marrow.Act>()
+    // Three more seconds, in which it comes to rest.
+    for _ in 0u32..112u32 {
+        let before: f32 = c.t
+        c.t = before + TICK
+        if c.t < c.last { provide { marrow.SimHost(sim), ForPlayer(box, true, true) } { work(mut c, before, Feel.none()) } }
+        let new: Vec<marrow.Act> = Vec.new<marrow.Act>()
+        match std.hot.try_box_claim<Outbox>(box) {
+            .Claimed { value } => {
+                let b: Outbox = move value
+                for a in b.acts { new.push(a) }
+                b.acts.clear()
+                let _: Option<Outbox> = std.hot.try_box_put<Outbox>(box, move b)
+            }
+            _ => assert false,
+        }
+        let due: Vec<marrow.Act> = if late { std.mem.replace<Vec<marrow.Act>>(mut waits, move new) } else { move new }
+        for a in due {
+            if a.kind != marrow.ACT_STRIKE || a.int[1u64] & marrow.STRIKE_ITEMS == 0u32 { continue }
+            assert a.int[1u64] & marrow.STRIKE_SET != 0u32 && a.num[5u64] == 0.0f32
+            let d: [f64; 3] = [at[0u64] - a.at[0u64], at[1u64] + 0.125 - a.at[1u64], at[2u64] - a.at[2u64]]
+            let far: f64 = std.f64.sqrt(d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64])
+            let wide: f64 = a.num[0u64].to_f64()
+            if far - 0.125 > wide || far < 0.05 { continue }
+            let push: f64 = a.num[2u64].to_f64()
+            let fall: f64 = 1.0 - 0.5 * std.f64.max(far - 0.125, 0.0) / wide
+            let speed: f64 = if push < 0.0 { -std.f64.min(-push * 0.05, far * 0.35) } else { push * 0.05 * fall }
+            for k in 0u64..3u64 { v[k] = d[k] / far * speed }
+            v[1u64] += a.num[3u64].to_f64() * 0.05 * fall
+        }
+        v[1u64] -= 0.04
+        for k in 0u64..3u64 { at[k] += v[k] }
+        let lies: bool = at[1u64] <= 0.0
+        if lies {
+            at[1u64] = 0.0
+            v[1u64] = 0.0
+        }
+        let drag: f64 = if lies { 0.588 } else { 0.98 }
+        v = [v[0u64] * drag, v[1u64] * 0.98, v[2u64] * drag]
+        // The box of the player and a block more on each side, half a block more above and below.
+        if std.f64.abs(at[0u64]) < 1.425 && std.f64.abs(at[2u64]) < 1.425 && at[1u64] < 2.3 { taken = true }
+    }
+    (at, taken)
+}
+
+test "an Undertow brings things near, but none so near that it is picked up" {
+    let come: u32 = 0u32
+    for late in [false, true] {
+        for stage in 1u32..5u32 {
+            for i in 0u32..240u32 {
+                let a: f32 = TAU * chance(i, 1u32)
+                let off: f32 = 2.2f32 + (pick(stage, [12.0f32, 18.0f32, 28.0f32, 50.0f32]) - 2.4f32) * chance(i, 2u32)
+                let (at, taken) = thing_after(stage, (off * std.f32.cos(a)).to_f64(), (off * std.f32.sin(a)).to_f64(), late)
+                let rest: f64 = std.f64.sqrt(at[0u64] * at[0u64] + at[2u64] * at[2u64])
+                assert !taken && rest > 2.0
+                if off > 6.0f32 && rest < 4.5 { come += 1u32 }
+            }
+        }
+    }
+    // It still does what it is for.
+    assert come > 700u32
+}
+
+test "with break_blocks off no spell digs, and it does all the rest" {
+    let (dug, other) = deeds_of_all(true)
+    let (none, same) = deeds_of_all(false)
+    assert dug > 20u64 && none == 0u64 && other > 100u64 && same == other
+}
+
+test "break_blocks is on by default, is put down to be found, and an odd word turns it off" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    assert provide { marrow.SimHost(sim) } { may_dig() }
+    assert setting(sim, BREAK_BLOCKS) == "true"
+    for (word, on) in [("off", false), ("false", false), ("flase", false), ("true", true), ("yes", true)] {
+        set_to(sim, BREAK_BLOCKS, word)
+        assert provide { marrow.SimHost(sim) } { may_dig() } == on
+        assert setting(sim, BREAK_BLOCKS) == word
+    }
+}
+
+test "a book is the same after it was packed, and anything else is no book" {
+    let b: Book = Book.empty()
+    b.awake = true
+    b.ink = 42.5f32
+    b.rank[page(.Storm)] = 3u32
+    b.mastery[page(.Storm)] = 12.0f32
+    b.total = 300.0f32
+    let raw: Vec<u8> = Book.pack(b)
+    let .Some(c) = Book.unpack(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert c.awake && c.ink == 42.5f32 && c.rank[page(.Storm)] == 3u32 && c.mastery[page(.Storm)] == 12.0f32 && c.total == 300.0f32
+    assert Book.unpack(raw.view_of()[0u64..71u64]) is .None
+}
+
+test "use fills a rank, a gift lifts it, and rank and ink limit the charge" {
+    let b: Book = Book.empty()
+    assert stage_room(b, .Lance, false) == 0u32 && stage_room(b, .Lance, true) == RANKS
+    b.rank[page(.Lance)] = 1u32
+    b.ink = ink_room(b)
+    assert stage_room(b, .Lance, false) == 1u32
+    let casts: u32 = 0u32
+    while !learn(mut b, .Lance, 4.0f32) { casts += 1u32 }
+    assert is_ripe(b, .Lance) && casts < 20u32
+    ascend(mut b, .Lance)
+    assert b.rank[page(.Lance)] == 2u32 && !is_ripe(b, .Lance) && stage_room(b, .Lance, false) == 2u32
+    b.ink = cost(.Lance, 2u32) - 1.0f32
+    assert stage_room(b, .Lance, false) == 1u32
+    // The sun fills faster than a torch, and a torch faster than the dark.
+    assert ink_flow(15u32, 0u32, 1.0f32, 0.0f32) > ink_flow(0u32, 14u32, 1.0f32, 0.0f32)
+    assert ink_flow(0u32, 14u32, 1.0f32, 0.0f32) > ink_flow(0u32, 0u32, 1.0f32, 0.0f32)
+    // The greatest spell fits a full master, and only just.
+    b.total = 5000.0f32
+    assert cost(.Dawn, 4u32) <= ink_room(b)
+}
+
+test "the beginning of a rune that is still being drawn does not lock too soon" {
+    // A star that pauses at its corners reads as a line, then a wedge: both wait the longest.
+    for spell in SPELLS {
+        if spell != .Lance && spell != .Sky { assert rest_for(spell) < rest_for(.Sky) }
+    }
+}
+
+test "holding R draws, letting go casts, and the magic ends" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.dt = 0.02f32 })
+    provide { marrow.SimHost(sim) } {
+        assert on_world_render_instanced() == 0u32
+    }
+    marrow.sim_set_key(sim, marrow.KEY_R, true)
+    provide { marrow.SimHost(sim) } {
+        for i in 0u32..20u32 {
+            assert on_world_render_instanced() > 0u32
+        }
+    }
+    marrow.sim_set_key(sim, marrow.KEY_R, false)
+    provide { marrow.SimHost(sim) } {
+        // Nothing was drawn: the ring goes away again.
+        for i in 0u32..40u32 {
+            let _: u32 = on_world_render_instanced()
+        }
+        assert on_world_render_instanced() == 0u32
+    }
+}
+
+// A computer on which the notice about bright light was answered.
+priv fn a_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.config.insert("notice_seen", "true") })
+    sim
+}
+
+/// The player in the tests, as the server knows them. The client calls itself `0`.
+priv const ME: u32 = 7u32
+
+// A world with one player who is at once the client and on the server.
+priv fn a_world(mode: u8, flags: u32) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.flags = flags | marrow.PLAYER_FLAG_ON_GROUND
+    v.game_mode = mode
+    for id in [marrow.LOCAL_PLAYER_ID, ME] {
+        let _: ai.EntityId = marrow.sim_add_player(sim, id, 0i32, marrow.Vec3d { x: 0.0, y: -EYE, z: 0.0 })
+        marrow.sim_set_player_vitals(sim, id, .Some(v))
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.monotonic_ns = 1_000_000_000u64 })
+    sim
+}
+
+// Puts an item into the hand of the player, on both sides.
+priv fn give(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str) {
+    let h: marrow.StackHandle = marrow.stack_handle_empty()
+    h.key.bits = prim.id_hash_full(item)
+    h.amount = 1i64
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        for i in 0u64..s.players.len() { s.players[i].inv[0u64] = h }
+    })
+}
+
+// Carries what was sent to the other side, `copies` times. Returns what bystanders would get.
+priv fn carry(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, copies: u32) -> Vec<(u64, Vec<u8>)> {
+    let sent: Vec<marrow.SentPacket> = std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SentPacket>>(sim, |mut s: marrow.SimState| -> Vec<marrow.SentPacket> {
+        std.mem.replace<Vec<marrow.SentPacket>>(mut s.sent, Vec.new<marrow.SentPacket>())
+    })
+    let seen: Vec<(u64, Vec<u8>)> = Vec.new<(u64, Vec<u8>)>()
+    for p in sent {
+        if p.channel == marrow.channel_hash(TO_SERVER) {
+            for _ in 0u32..copies { marrow.sim_push_packet(sim, p.channel, ME, p.payload) }
+        } else if p.target is .Player { player_id: _ } {
+            marrow.sim_push_packet(sim, p.channel, 0u32, p.payload)
+        } else {
+            seen.push((p.channel, p.payload.clone()))
+        }
+    }
+    seen
+}
+
+/// What came of a `play`.
+priv struct Played {
+    pub acts: Vec<marrow.SimAct>
+    pub seen: Vec<(u64, Vec<u8>)>
+}
+
+// Draws `spell` with the eye, holds it for `hold` pictures and lets go, while the server runs too.
+// Every message to the server comes `copies` times.
+priv fn play(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, spell: Spell, hold: u64, copies: u32) -> Played {
+    play_until(sim, spell, hold, copies, 9999u64)
+}
+
+// The same, but the player dies `doom` pictures after letting go.
+priv fn play_until(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, spell: Spell, hold: u64, copies: u32, doom: u64) -> Played {
+    let out: Played = Played { acts: Vec.new<marrow.SimAct>(), seen: Vec.new<(u64, Vec<u8>)>() }
+    let steps: Vec<[f32; 2]> = hand(spell, 0.0f32, 0.8f32, 0.02f32, 3u32)
+    let _: Vec<marrow.SimAct> = marrow.sim_take_acts(sim)
+    // The greeting comes first, and a Dawnfall has to land at the end.
+    let begin_at: u64 = 4u64
+    for step_no in 0u64..(begin_at + steps.len() + hold + 110u64) {
+        let i: u64 = if step_no < begin_at { 0u64 } else { step_no - begin_at }
+        if step_no == begin_at { marrow.sim_set_key(sim, marrow.KEY_R, true) }
+        // Straight ahead is +Z, so the rune's right is -X.
+        let q: [f32; 2] = if i == 0u64 { [0.0f32, 0.0f32] } else if i <= steps.len() { steps[i - 1u64] } else { steps[steps.len() - 1u64] }
+        let yaw: f32 = std.f32.atan2(q[0u64], ARM) * 360.0f32 / TAU
+        let pitch: f32 = -std.f32.atan2(q[1u64], std.f32.sqrt(ARM * ARM + q[0u64] * q[0u64])) * 360.0f32 / TAU
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dt = 0.05f32
+            s.monotonic_ns += 50_000_000u64
+            s.yaw = yaw
+            s.pitch = pitch
+            s.light_draws.clear()
+        })
+        if i == steps.len() + 1u64 + hold {
+            marrow.sim_set_key(sim, marrow.KEY_R, false)
+        }
+        if i == steps.len() + 1u64 + hold + doom {
+            let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+            v.flags = marrow.PLAYER_FLAG_DEAD
+            v.game_mode = marrow.GAME_MODE_CREATIVE
+            for id in [marrow.LOCAL_PLAYER_ID, ME] { marrow.sim_set_player_vitals(sim, id, .Some(v)) }
+        }
+        let _: u32 = provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+        for one in carry(sim, copies) { out.seen.push(one.clone()) }
+        provide { marrow.SimHost(sim) } {
+            on_net_c2s()
+            on_server_tick()
+        }
+        for one in carry(sim, copies) { out.seen.push(one.clone()) }
+        provide { marrow.SimHost(sim) } { on_net_s2c() }
+        for a in marrow.sim_take_acts(sim) { out.acts.push(a) }
+    }
+    out
+}
+
+priv fn count_of(p: Played, kind: u32) -> u64 {
+    let n: u64 = 0u64
+    for a in p.acts {
+        assert a.player_id == ME
+        if a.act.kind == kind { n += 1u64 }
+    }
+    n
+}
+
+priv fn close(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(sim) } { on_shutdown() }
+}
+
+test "each rune, drawn with the eye, does its deeds on the server in every form" {
+    for spell in SPELLS {
+        for sneak in [0u32, marrow.PLAYER_FLAG_SNEAKING] {
+            let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, sneak)
+            defer {
+                close(sim)
+                marrow.sim_close(move sim)
+            }
+            // Static waits for someone to come near.
+            let p: Played = play(sim, spell, 20u64, 1u32)
+            assert p.acts.len() > 0u64 || (spell == .Storm && sneak != 0u32)
+            // A bolt of the game would light up the whole sky.
+            assert count_of(p, marrow.ACT_BOLT) == 0u64
+        }
+    }
+}
+
+test "an ask that comes three times is one cast" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    assert count_of(play(sim, .Lance, 0u64, 3u32), marrow.ACT_STRIKE) == 1u64
+}
+
+test "a server that lost sight of a player for a moment still casts for them" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    assert count_of(play(sim, .Lance, 0u64, 1u32), marrow.ACT_STRIKE) == 1u64
+    let gone: Vec<marrow.SimPlayer> = std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SimPlayer>>(sim, |mut s: marrow.SimState| -> Vec<marrow.SimPlayer> {
+        std.mem.replace<Vec<marrow.SimPlayer>>(mut s.players, Vec.new<marrow.SimPlayer>())
+    })
+    for _ in 0u32..40u32 {
+        provide { marrow.SimHost(sim) } { on_server_tick() }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        for p in gone { s.players.push(p.clone()) }
+    })
+    // The client has its answer and does not greet again.
+    assert count_of(play(sim, .Lance, 0u64, 1u32), marrow.ACT_STRIKE) == 1u64
+}
+
+// Draws `n` pictures of the client, while nothing it sends arrives anywhere. Returns how many messages were lost.
+priv fn pictures_unheard(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: u32) -> u64 {
+    for _ in 0u32..n {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dt = 0.05f32
+            s.monotonic_ns += 50_000_000u64
+        })
+        let _: u32 = provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let lost: u64 = s.sent.len()
+        s.sent.clear()
+        lost
+    })
+}
+
+test "a greeting from nobody takes no seat, and the player who comes after it casts" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    // In the first pictures of a world the client may not know its own number yet, and greets as 0.
+    let _: u32 = provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+    let sent: Vec<marrow.SentPacket> = std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SentPacket>>(sim, |mut s: marrow.SimState| -> Vec<marrow.SentPacket> {
+        std.mem.replace<Vec<marrow.SentPacket>>(mut s.sent, Vec.new<marrow.SentPacket>())
+    })
+    assert sent.len() == 1u64
+    marrow.sim_push_packet(sim, sent[0u64].channel, 0u32, sent[0u64].payload)
+    provide { marrow.SimHost(sim) } { on_net_c2s() }
+    assert count_of(play(sim, .Lance, 0u64, 1u32), marrow.ACT_STRIKE) == 1u64
+    let seats: u64 = 99u64
+    provide { marrow.SimHost(sim) } {
+        let .Some(root) = roots(false) else { return }
+        if std.hot.try_box_claim<Keeper>(root.keep) is .Claimed { value } {
+            let k: Keeper = move value
+            seats = k.seats.len()
+            let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+        }
+    }
+    assert seats == 1u64
+}
+
+test "an answer to an older greeting does not end the greeting" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    // The first greeting arrives, and its answer waits.
+    let _: u32 = provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+    let _: Vec<(u64, Vec<u8>)> = carry(sim, 1u32)
+    provide { marrow.SimHost(sim) } { on_net_c2s() }
+    let _: Vec<(u64, Vec<u8>)> = carry(sim, 1u32)
+    // The game stands still for so long that the client begins anew, and that greeting is lost.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.monotonic_ns += 4_000_000_000u64 })
+    assert pictures_unheard(sim, 1u32) == 1u64
+    provide { marrow.SimHost(sim) } { on_net_s2c() }
+    assert count_of(play(sim, .Lance, 0u64, 1u32), marrow.ACT_STRIKE) == 1u64
+}
+
+test "a server that knows another session asks for a new greeting, and the next cast counts" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    assert count_of(play(sim, .Lance, 0u64, 1u32), marrow.ACT_STRIKE) == 1u64
+    provide { marrow.SimHost(sim) } {
+        let .Some(root) = roots(false) else { return }
+        if std.hot.try_box_claim<Keeper>(root.keep) is .Claimed { value } {
+            let k: Keeper = move value
+            k.seats[0u64].session = k.seats[0u64].session ^ 2u32
+            let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+        }
+    }
+    // An ask from a session that is not the player's is never done, however often it comes.
+    assert count_of(play(sim, .Lance, 0u64, 3u32), marrow.ACT_STRIKE) == 0u64
+    assert count_of(play(sim, .Lance, 0u64, 3u32), marrow.ACT_STRIKE) == 1u64
+}
+
+test "a server that was too slow to answer any greeting still hears the next cast" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    assert pictures_unheard(sim, 140u32) == 5u64
+    assert count_of(play(sim, .Lance, 0u64, 1u32), marrow.ACT_STRIKE) == 1u64
+}
+
+test "a server that does not know where a player is says no, and is not silent" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    assert count_of(play(sim, .Lance, 0u64, 1u32), marrow.ACT_STRIKE) == 1u64
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.players.clear() })
+    provide { marrow.SimHost(sim) } {
+        let .Some(root) = roots(false) else { return }
+        match std.hot.try_box_claim<Keeper>(root.keep) {
+            .Claimed { value } => {
+                let k: Keeper = move value
+                let a: Ask = Ask { session: k.seats[0u64].session, number: k.seats[0u64].number + 1u32, spell: .Lance, folded: false, stage: 1u32, miss: 0.05f32, seed: 1u32, from: [0.0f64; 3], to: [0.0f64, 0.0f64, 9.0f64], dir: [0.0f32, 0.0f32, 1.0f32], normal: [0.0f32, 1.0f32, 0.0f32], hit: false }
+                judge(mut k.seats[0u64], a, root.out)
+                let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+            }
+            _ => {}
+        }
+    }
+    let told: u32 = 0u32
+    let sent: Vec<marrow.SentPacket> = std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SentPacket>>(sim, |mut s: marrow.SimState| -> Vec<marrow.SentPacket> {
+        std.mem.replace<Vec<marrow.SentPacket>>(mut s.sent, Vec.new<marrow.SentPacket>())
+    })
+    for p in sent {
+        if Word.unpack(p.payload) is .Some(w) {
+            if w.why == .No && w.num > 0u32 && w.extra == NO_BUSY { told += 1u32 }
+        }
+    }
+    assert told == 1u32
+}
+
+test "in survival a rune wants its token once, and after that ink" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    assert play(sim, .Lance, 0u64, 1u32).acts.len() == 0u64
+    give(sim, "minecraft:amethyst_shard")
+    let first: Played = play(sim, .Lance, 0u64, 1u32)
+    assert count_of(first, marrow.ACT_TAKE) == 1u64 && count_of(first, marrow.ACT_STRIKE) == 1u64
+    give(sim, "minecraft:stick")
+    let next: Played = play(sim, .Lance, 0u64, 1u32)
+    assert count_of(next, marrow.ACT_TAKE) == 0u64 && count_of(next, marrow.ACT_STRIKE) == 1u64
+    // Another rune is still unknown.
+    assert play(sim, .Storm, 0u64, 1u32).acts.len() == 0u64
+}
+
+test "a server without Arcana is told apart, and the magic there is only light" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    // Nobody carries the greeting anywhere.
+    for _ in 0u32..140u32 {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dt = 0.05f32
+            s.monotonic_ns += 50_000_000u64
+        })
+        let _: u32 = provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+    }
+    let hellos: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+    assert hellos == 5u64
+    let root: Option<Root> = provide { marrow.SimHost(sim) } { roots(false) }
+    let .Some(r) = root else {
+        assert false
+        return
+    }
+    let alone_now: bool = false
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        alone_now = s.alone && !s.here && is_free(s)
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+    assert alone_now
+}
+
+test "a bystander draws the same cast from what the server shows" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    let other: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        close(other)
+        marrow.sim_close(move sim)
+        marrow.sim_close(move other)
+    }
+    let p: Played = play(sim, .Quiet, 0u64, 1u32)
+    let shows: u32 = 0u32
+    let _: u32 = provide { marrow.SimHost(other) } { on_world_render_instanced() }
+    let session: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(other, |mut s: marrow.SimState| -> u32 { wire.get_u32_le(s.sent[0u64].payload, 4u64) })
+    marrow.sim_push_packet(other, marrow.channel_hash(TO_CLIENT), 0u32, Word.pack(Word { why: .Here, who: 99u32, num: session, book: Book.empty() }))
+    provide { marrow.SimHost(other) } { on_net_s2c() }
+    for one in p.seen {
+        let (channel, raw) = one
+        if channel == marrow.channel_hash(TO_OTHERS) && raw.len() == SHOW_BYTES { shows += 1u32 }
+        // Twice: it must not be drawn twice.
+        marrow.sim_push_packet(other, channel, 0u32, raw)
+        marrow.sim_push_packet(other, channel, 0u32, raw)
+    }
+    assert shows == 1u32
+    provide { marrow.SimHost(other) } { on_net_s2c() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(other, |mut s: marrow.SimState| { s.dt = 0.05f32 })
+    assert provide { marrow.SimHost(other) } { on_world_render_instanced() } > 0u32
+    let root: Option<Root> = provide { marrow.SimHost(other) } { roots(false) }
+    let .Some(r) = root else {
+        assert false
+        return
+    }
+    let casts: u64 = 0u64
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        casts = s.casts.len()
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+    assert casts == 1u64
+}
+
+// How many spells a client still has in the air.
+priv fn casts_in(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    let n: u64 = 9999u64
+    let root: Option<Root> = provide { marrow.SimHost(sim) } { roots(false) }
+    let .Some(r) = root else { return n }
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        n = s.casts.len()
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+    n
+}
+
+test "who dies before a Dawnfall lands ends it, for the world and for every eye" {
+    let whole: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    let cut_one: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(whole)
+        close(cut_one)
+        marrow.sim_close(move whole)
+        marrow.sim_close(move cut_one)
+    }
+    // Alive it lands, and its embers are still there.
+    assert count_of(play(whole, .Dawn, 0u64, 1u32), marrow.ACT_DIG) == 1u64 && casts_in(whole) == 1u64
+    let p: Played = play_until(cut_one, .Dawn, 0u64, 1u32, 30u64)
+    assert count_of(p, marrow.ACT_DIG) == 0u64 && count_of(p, marrow.ACT_STRIKE) == 0u64 && casts_in(cut_one) == 0u64
+    let told: u32 = 0u32
+    for one in p.seen {
+        let (channel, raw) = one
+        if channel == marrow.channel_hash(TO_CLIENT) {
+            if Word.unpack(raw) is .Some(m) {
+                if m.why == .Cut && m.who == ME { told += 1u32 }
+            }
+        }
+    }
+    assert told == 1u32
+}
+
+test "a spell that was cut off is not paid back later" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    let b: Book = Book.empty()
+    b.awake = true
+    b.ink = 40.0f32
+    let s: Seat = Seat {
+        id: ME, session: 1u32, number: 1u32, key: 1u64, book: move b, changed: false, told: 0u32, unsaved: 0.0f32, last: 0u64, cast_at: [0u64; 7]
+        streak: 0u32, seen: 0u32, feel: Feel.none(), eye: [0.0f64; 3], dim: 0i32, casts: Vec.new<Cast>(), paid: Vec.new<Paid>()
+    }
+    s.paid.push(Paid { num: 1u32, spell: .Dawn, ink: 30.0f32, hit: false })
+    s.casts.push(some_cast(.Dawn, false, 1u32))
+    provide { marrow.SimHost(sim) } { end_all(mut s, 0i32, [0.0f64; 3]) }
+    s.feel.news.push(marrow.News { number: 1u32, id: 1u32, kind: .Refused, refusal: .Dead, hits: 0u32, kills: 0u32, amount: 0.0f32, at: [0.0f64; 3] })
+    provide { marrow.SimHost(sim) } { hear(mut s) }
+    assert s.book.ink == 40.0f32 && s.casts.len() == 0u64
+}
+
+test "a client that begins anew is not paid for its old numbers" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let k: Keeper = keeper_new()
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 1u32) }
+    k.seats[0u64].paid.push(Paid { num: 1u32, spell: .Lance, ink: 10.0f32, hit: false })
+    k.seats[0u64].casts.push(some_cast(.Lance, false, 1u32))
+    // The same greeting again changes nothing, another session forgets both.
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 1u32) }
+    assert k.seats[0u64].paid.len() == 1u64 && k.seats[0u64].casts.len() == 1u64
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 2u32) }
+    assert k.seats.len() == 1u64 && k.seats[0u64].paid.len() == 0u64 && k.seats[0u64].casts.len() == 0u64
+}
+
+test "a spell that was cut off goes out and leaves no light that is not a number" {
+    for spell in SPELLS {
+        let c: Cast = some_cast(spell, false, 4u32)
+        c.t = 0.4f32
+        cut_off(mut c)
+        c.cut = CUT
+        cut_off(mut c)
+        assert c.cut == CUT
+        let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+        paint_cast(mut out, c)
+        for l in out { assert marrow.light_is_finite(l) && l.power == 0.0f32 && l.glow == 0.0f32 }
+    }
+}
+
+test "a spell that the engine refuses gives its ink back, once" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    let b: Book = Book.empty()
+    b.awake = true
+    b.rank[0u64] = 1u32
+    b.ink = 40.0f32
+    let s: Seat = Seat {
+        id: ME, session: 1u32, number: 1u32, key: 1u64, book: move b, changed: false, told: 0u32, unsaved: 0.0f32, last: 0u64, cast_at: [0u64; 7]
+        streak: 0u32, seen: 0u32, feel: Feel.none(), eye: [0.0f64; 3], dim: 0i32, casts: Vec.new<Cast>(), paid: Vec.new<Paid>()
+    }
+    s.paid.push(Paid { num: 1u32, spell: .Lance, ink: 10.0f32, hit: false })
+    s.paid.push(Paid { num: 2u32, spell: .Lance, ink: 10.0f32, hit: false })
+    let no: marrow.News = marrow.News { number: 1u32, id: 1u32, kind: .Refused, refusal: .Protected, hits: 0u32, kills: 0u32, amount: 0.0f32, at: [0.0f64; 3] }
+    let again: marrow.News = no
+    again.number = 2u32
+    // The second spell hit before its dig was refused: it did its work.
+    let hit: marrow.News = marrow.News { number: 3u32, id: 2u32, kind: .Hit, refusal: .None, hits: 1u32, kills: 0u32, amount: 5.0f32, at: [0.0f64; 3] }
+    let late: marrow.News = no
+    late.number = 4u32
+    late.id = 2u32
+    for n in [no, again, hit, late] { s.feel.news.push(n) }
+    provide { marrow.SimHost(sim) } { hear(mut s) }
+    assert s.book.ink == 50.0f32 && s.seen == 4u32
+    provide { marrow.SimHost(sim) } { hear(mut s) }
+    assert s.book.ink == 50.0f32
+}
+
+test "a light with a bad number is put out, not sent" {
+    let bad: marrow.Light = marrow.Light.orb([0.0, 64.0, 0.0], 0.5f32, [1.0f32; 3])
+    bad.haze = std.f32.NAN
+    let all: [marrow.Light; 1] = [bad]
+    soften(mut all, [0.0, 64.0, 0.0], false)
+    assert marrow.light_is_finite(all[0u64]) && all[0u64].power == 0.0f32
+}
+
+priv fn seal_at(spell: Spell, t: f32, wait: f32, stage: u32, day: f32) -> Vec<marrow.Light> {
+    let r: Rune = Rune {
+        plane: Plane.facing([0.0, 64.0, 0.0], [0.0f32, 0.0f32, 1.0f32])
+        spell: .Some(spell)
+        t
+        strength: 1.0f32
+        drawn: cut(outline(spell))
+        ideal: cut(outline(spell))
+        ring: [0.0f32, 0.0f32]
+        seed: 7u32
+        cast: false
+        held: t < LOCK
+        wait
+        stage
+        room: 4u32
+        day
+    }
+    let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+    paint_rune(mut out, r)
+    out
+}
+
+test "a seal leaves room in the frame, lights the world with few lights, and is clearest when full" {
+    for spell in SPELLS {
+        for i in 0u32..20u32 {
+            let t: f32 = GONE * i.to_f32() / 20.0f32
+            assert seal_at(spell, t, 0.0f32, 1u32, 1.0f32).len() <= 170u64
+        }
+        let half: Vec<marrow.Light> = seal_at(spell, RINGS + 0.02f32, 2.7f32, 3u32, 1.0f32)
+        let full: Vec<marrow.Light> = seal_at(spell, RINGS + 0.02f32, 3.6f32, 4u32, 1.0f32)
+        assert half.len() <= 200u64 && full.len() <= 170u64
+        let strong: u32 = 0u32
+        for l in full {
+            if l.power > 0.0f32 { strong += 1u32 }
+        }
+        assert strong <= 3u32
+    }
+}
+
+test "no light near the eye can turn the picture white, and the calm setting is calmer" {
+    let eye: [f64; 3] = [0.0, 64.0, 0.0]
+    let near: marrow.Light = marrow.Light.orb([0.0, 63.0, 0.0], 0.5f32, [1.0f32; 3])
+    near.power = 500.0f32
+    let far_one: marrow.Light = marrow.Light.orb([0.0, 64.0, 100.0], 0.5f32, [1.0f32; 3])
+    far_one.power = 500.0f32
+    let loud: [marrow.Light; 2] = [near, far_one]
+    soften(mut loud, eye, false)
+    assert loud[0u64].power <= GLARE_MAX * 5.0f32 && loud[1u64].power == 500.0f32
+    let quiet: [marrow.Light; 2] = [near, far_one]
+    soften(mut quiet, eye, true)
+    assert quiet[0u64].power < loud[0u64].power && quiet[0u64].glow <= 1.8f32 && quiet[0u64].haze < loud[0u64].haze
+}
+
+test "a player who asks for nonsense gets one line in the log every few seconds" {
+    let h: Hush = Hush { at: 0u64, held: 0u32 }
+    let start: u64 = 1_000_000_000u64
+    let lines: u32 = 0u32
+    let held: u32 = 0u32
+    // Twenty bad asks a second for eleven seconds.
+    for i in 0u32..220u32 {
+        if may_speak(mut h, start + i.to_u64() * 50_000_000u64) is .Some(n) {
+            lines += 1u32
+            held += n
+        }
+    }
+    assert lines == 3u32 && held == 198u32 && h.held == 19u32
+}
+
+// A client of another player, numbered 99, who stands where the caster is seen too.
+priv fn a_watcher() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    let _: u32 = provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+    let session: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 { wire.get_u32_le(s.sent[0u64].payload, 4u64) })
+    marrow.sim_push_packet(sim, marrow.channel_hash(TO_CLIENT), 0u32, Word.pack(Word { why: .Here, who: 99u32, num: session, book: Book.empty() }))
+    provide { marrow.SimHost(sim) } { on_net_s2c() }
+    sim
+}
+
+// Draws `n` pictures of the watcher. Returns the lights of the last one.
+priv fn watch(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: u32) -> u32 {
+    let lights: u32 = 0u32
+    for _ in 0u32..n {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dt = 0.05f32
+            s.monotonic_ns += 50_000_000u64
+            s.light_draws.clear()
+        })
+        lights = provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+    }
+    lights
+}
+
+// The same, after it has heard `raw`.
+priv fn watch_after(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, raw: Vec<u8>, n: u32) -> u32 {
+    marrow.sim_push_packet(sim, marrow.channel_hash(TO_OTHERS), 0u32, raw)
+    provide { marrow.SimHost(sim) } { on_net_s2c() }
+    watch(sim, n)
+}
+
+priv fn a_sign(stage: u32) -> Sign {
+    Sign { who: ME, session: 0u32, on: true, spell: .Dawn, folded: false, stage, room: 4u32, seed: 3u32, turn: 0.0f32, off: [0.0f32, 0.0f32, 2.2f32] }
+}
+
+// How many seals of others a client draws.
+priv fn others_in(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    let n: u64 = 9999u64
+    let root: Option<Root> = provide { marrow.SimHost(sim) } { roots(false) }
+    let .Some(r) = root else { return n }
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        n = s.others.len()
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+    n
+}
+
+test "others see the seal grow in front of its player, and it falls into the spell" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    let other: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_watcher()
+    defer {
+        close(sim)
+        close(other)
+        marrow.sim_close(move sim)
+        marrow.sim_close(move other)
+    }
+    let p: Played = play(sim, .Dawn, 90u64, 1u32)
+    let stages: [u32; 5] = [0u32; 5]
+    let signs: u32 = 0u32
+    let cast_seen: bool = false
+    for one in p.seen {
+        let (channel, raw) = one
+        if channel != marrow.channel_hash(TO_OTHERS) { continue }
+        if raw.len() == SHOW_BYTES {
+            // Before the spell comes the seal stands there, full.
+            assert others_in(other) == 1u64 && watch(other, 1u32) > 20u32
+            cast_seen = true
+        } else {
+            let .Some(n) = Sign.unpack(raw) else {
+                assert false
+                return
+            }
+            // Nobody else learns the session, and nothing puts out what was cast.
+            assert n.on && n.who == ME && n.session == 0u32 && n.spell == .Dawn && !cast_seen
+            stages[n.stage.to_u64()] += 1u32
+            signs += 1u32
+        }
+        let lights: u32 = watch_after(other, raw.clone(), 8u32)
+        assert lights > 0u32 && lights <= 256u32
+    }
+    assert cast_seen && stages[1u64] > 0u32 && stages[2u64] > 0u32 && stages[3u64] > 0u32 && stages[4u64] > 0u32 && signs <= 8u32
+    let _: u32 = watch(other, 10u32)
+    assert others_in(other) == 0u64 && casts_in(other) == 1u64
+}
+
+test "a seal goes out by itself when its end is lost, and at once when its player is gone" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_watcher()
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    assert watch_after(sim, Sign.pack(a_sign(1u32)), 40u32) > 0u32 && others_in(sim) == 1u64
+    // Told again, it stays. Never told again, it falls apart.
+    assert watch_after(sim, Sign.pack(a_sign(2u32)), 90u32) > 0u32 && others_in(sim) == 1u64
+    assert watch(sim, 40u32) == 0u32 && others_in(sim) == 0u64
+    // The end that does arrive is quick.
+    let end: Sign = a_sign(1u32)
+    end.on = false
+    let _: u32 = watch_after(sim, Sign.pack(a_sign(1u32)), 10u32)
+    assert watch_after(sim, Sign.pack(end), 12u32) == 0u32 && others_in(sim) == 0u64
+    let _: u32 = watch_after(sim, Sign.pack(a_sign(1u32)), 10u32)
+    assert others_in(sim) == 1u64
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.players.clear() })
+    assert watch(sim, 1u32) == 0u32 && others_in(sim) == 0u64
+}
+
+// Sends `n` to the server `times` times as the player, and runs `ticks` ticks. Returns the signs passed on.
+priv fn send_signs(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: Sign, times: u32, ticks: u32) -> Vec<Sign> {
+    for i in 0u32..times {
+        marrow.sim_push_packet(sim, marrow.channel_hash(TO_SERVER), ME, Sign.pack(n))
+        if i % 60u32 == 59u32 { provide { marrow.SimHost(sim) } { on_net_c2s() } }
+    }
+    provide { marrow.SimHost(sim) } { on_net_c2s() }
+    for _ in 0u32..ticks { provide { marrow.SimHost(sim) } { on_server_tick() } }
+    let out: Vec<Sign> = Vec.new<Sign>()
+    for one in carry(sim, 0u32) {
+        let (channel, raw) = one
+        if channel == marrow.channel_hash(TO_OTHERS) {
+            if Sign.unpack(raw) is .Some(got) { out.push(got) }
+        }
+    }
+    out
+}
+
+// The player greets the server with the session 5.
+priv fn seated(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(HELLO_BYTES)
+    w.push_u32_le(ASK_VERSION)
+    w.push_u32_le(5u32)
+    marrow.sim_push_packet(sim, marrow.channel_hash(TO_SERVER), ME, w.into_vec())
+    provide { marrow.SimHost(sim) } { on_net_c2s() }
+    for _ in 0u32..30u32 { provide { marrow.SimHost(sim) } { on_server_tick() } }
+    let _: Vec<(u64, Vec<u8>)> = carry(sim, 0u32)
+}
+
+test "a flood of signs is held back, does nothing else, and its end still comes through" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    seated(sim)
+    let n: Sign = a_sign(4u32)
+    n.session = 5u32
+    assert send_signs(sim, n, 300u32, 0u32).len() == 12u64
+    let untouched: bool = false
+    provide { marrow.SimHost(sim) } {
+        let .Some(root) = roots(false) else { return }
+        if std.hot.try_box_claim<Keeper>(root.keep) is .Claimed { value } {
+            let k: Keeper = move value
+            untouched = k.seats[0u64].number == 0u32 && k.seats[0u64].casts.len() == 0u64 && k.seats[0u64].paid.len() == 0u64
+            untouched = untouched && k.seats[0u64].streak == 0u32 && k.seats[0u64].last == 0u64 && k.seats[0u64].unsaved == 0.0f32
+            let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+        }
+    }
+    assert untouched
+    n.on = false
+    let end: Vec<Sign> = send_signs(sim, n, 300u32, 0u32)
+    assert end.len() == 1u64 && !end[0u64].on
+    // Another session is not heard at all.
+    for _ in 0u32..40u32 { provide { marrow.SimHost(sim) } { on_server_tick() } }
+    n.on = true
+    n.session = 6u32
+    assert send_signs(sim, n, 1u32, 0u32).len() == 0u64
+    n.session = 5u32
+    assert send_signs(sim, n, 1u32, 0u32).len() == 1u64
+}
+
+test "nobody shows a rune that they do not know, nor a stage that they cannot reach" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    seated(sim)
+    let n: Sign = a_sign(4u32)
+    n.session = 5u32
+    n.spell = .Lance
+    assert send_signs(sim, n, 1u32, 10u32).len() == 0u64
+    // With its shard in the hand a first line is shown, but no more than that.
+    give(sim, "minecraft:amethyst_shard")
+    for _ in 0u32..10u32 { provide { marrow.SimHost(sim) } { on_server_tick() } }
+    let got: Vec<Sign> = send_signs(sim, n, 1u32, 0u32)
+    assert got.len() == 1u64 && got[0u64].stage == 1u32 && got[0u64].room == 1u32
+    n.spell = .Dawn
+    assert send_signs(sim, n, 1u32, 0u32).len() == 0u64
+}
+
+test "who dies with a seal in the hand puts it out for everyone" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    seated(sim)
+    let n: Sign = a_sign(4u32)
+    n.session = 5u32
+    assert send_signs(sim, n, 1u32, 3u32).len() == 1u64
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.flags = marrow.PLAYER_FLAG_DEAD
+    v.game_mode = marrow.GAME_MODE_CREATIVE
+    marrow.sim_set_player_vitals(sim, ME, .Some(v))
+    let end: Vec<Sign> = send_signs(sim, n, 0u32, 10u32)
+    assert end.len() == 1u64 && !end[0u64].on && end[0u64].who == ME
+}
+
+test "many seals around leave room in the picture and throw no shadows" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_watcher()
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    let root: Option<Root> = provide { marrow.SimHost(sim) } { roots(false) }
+    let .Some(r) = root else {
+        assert false
+        return
+    }
+    let .Claimed { value } = std.hot.try_box_claim<Live>(r.live) else {
+        assert false
+        return
+    }
+    let s: Live = move value
+    let e: Eye = Eye { pos: [0.0, 66.0, 0.0], dir: [0.0f32, 0.0f32, 1.0f32], dim: 0i32 }
+    for i in 0u32..16u32 {
+        let spell: Spell = SPELLS[(i % 7u32).to_u64()]
+        let line_now: Vec<[f32; 2]> = turned_outline(spell, 0.0f32)
+        s.others.push(Other {
+            who: 10u32 + i, aim: [0.0f32, 0.0f32, 1.0f32], out: 4.0f32, quiet: 0.0f32
+            rune: Rune {
+                plane: Plane.facing([i.to_f32().to_f64(), 66.0, (5.0f32 + 4.0f32 * i.to_f32()).to_f64()], [0.0f32, 0.0f32, -1.0f32]), spell: .Some(spell), t: RINGS + 0.02f32, strength: 1.0f32
+                drawn: line_now.clone(), ideal: line_now.clone(), ring: [0.0f32, 0.0f32], seed: i, cast: false, held: true, stage: 4u32, room: 4u32, wait: 4.0f32, day: 1.0f32
+            }
+        })
+    }
+    let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+    paint_others(mut out, s, e)
+    assert out.len() > 100u64 && out.len() <= 256u64
+    for l in out { assert marrow.light_is_finite(l) && l.flags & marrow.LIGHT_NO_SHADOW != 0u32 }
+    // With a seal in the own hand the others are only outlines.
+    s.drawing = true
+    let more: Vec<marrow.Light> = seal_at(.Dawn, RINGS + 0.02f32, 3.6f32, 4u32, 1.0f32)
+    let own: u64 = more.len()
+    paint_others(mut more, s, e)
+    assert more.len() > own && more.len() <= 256u64
+    let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+}
+
+test "the warm lamps after a Dawnfall stay clear of a slope" {
+    let size: f32 = dawn_size(1u32)
+    let c: Cast = some_cast(.Dawn, false, 1u32)
+    // A hill that climbs to one side.
+    c.ground = Vec.new<([f64; 3], f32)>()
+    for i in 0u32..RIM {
+        let a: f32 = TAU * i.to_f32() / RIM.to_f32()
+        c.ground.push(([c.to[0u64] + (size * std.f32.cos(a)).to_f64(), c.to[1u64] + (0.6f32 * size * std.f32.cos(a)).to_f64(), c.to[2u64] + (size * std.f32.sin(a)).to_f64()], i.to_f32()))
+    }
+    c.t = DAWN_LANDS + 0.5f32
+    let lamps: u32 = 0u32
+    for seed in 0u32..24u32 {
+        c.seed = seed
+        let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+        paint_dawn(mut out, c)
+        for l in out {
+            if l.power > 100.0f32 && l.soft >= 6.0f32 {
+                lamps += 1u32
+                assert l.pos[1u64] - c.to[1u64] - 0.6 * (l.pos[0u64] - c.to[0u64]) > 8.0
+            }
+        }
+    }
+    assert lamps == 48u32
+}
+
+test "the ring of a Dawnfall follows a slope, and neither a tree nor a gap throws it off" {
+    let size: f32 = dawn_size(1u32)
+    let raw: Vec<f32> = Vec.new<f32>()
+    // A slope that climbs half a block each block to one side.
+    for k in 0u64..LAND_RINGS {
+        for i in 0u64..LAND_WAYS { raw.push(0.5f32 * size * LAND_AT[k] * std.f32.cos(TAU * i.to_f32() / LAND_WAYS.to_f32())) }
+    }
+    raw[LAND_WAYS + 5u64] += 9.0f32
+    raw[2u64 * LAND_WAYS + 20u64] = LAND_NONE
+    let c: Cast = some_cast(.Dawn, false, 1u32)
+    c.ground = Vec.new<([f64; 3], f32)>()
+    c.land = land_from(raw)
+    let rolls: u32 = 0u32
+    for step_no in 1u32..40u32 {
+        c.t = DAWN_LANDS + 0.06f32 + 0.03f32 * step_no.to_f32()
+        let out: Vec<Piece> = Vec.new<Piece>()
+        build_cast(mut out, c, 1.0f32)
+        // The wave is built last: 112 heaps of two pieces.
+        if out.len() < 224u64 { continue }
+        for i in out.len() - 224u64..out.len() {
+            let one: Piece = out[i]
+            rolls += 1u32
+            let over: f64 = one.at[1u64] - c.to[1u64] - 0.5 * (one.at[0u64] - c.to[0u64])
+            // At its end the wave goes down into the ground as a whole.
+            assert over > -3.6 && over < 2.9
+        }
+        let p: Plane = land_plane(c, size, size, 0.5f32)
+        assert p.normal[0u64] < -0.35f32 && p.normal[1u64] > 0.8f32
+    }
+    assert rolls > 1000u32
+    // Without the heights it is flat, and still there.
+    c.land = Vec.new<f32>()
+    assert land_at(c, 1.0f32, size, size) == 0.0f32
+}
+
+test "nothing is sent to a player who has left, and what they cast does not come down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    seated(sim)
+    provide { marrow.SimHost(sim) } {
+        let .Some(root) = roots(false) else { return }
+        if std.hot.try_box_claim<Keeper>(root.keep) is .Claimed { value } {
+            let k: Keeper = move value
+            k.seats[0u64].casts.push(some_cast(.Dawn, false, 1u32))
+            k.seats[0u64].changed = true
+            let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+        }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.players.clear()
+        s.sent.clear()
+    })
+    let _: Vec<marrow.SimAct> = marrow.sim_take_acts(sim)
+    for _ in 0u32..120u32 { provide { marrow.SimHost(sim) } { on_server_tick() } }
+    let sent: Vec<marrow.SentPacket> = std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SentPacket>>(sim, |mut s: marrow.SimState| -> Vec<marrow.SentPacket> {
+        std.mem.replace<Vec<marrow.SentPacket>>(mut s.sent, Vec.new<marrow.SentPacket>())
+    })
+    let cuts: u32 = 0u32
+    for p in sent {
+        assert !(p.target is .Player { player_id: _ })
+        if Word.unpack(p.payload) is .Some(w) {
+            if w.why == .Cut { cuts += 1u32 }
+        }
+    }
+    assert cuts == 1u32 && marrow.sim_take_acts(sim).len() == 0u64
+}
+
+test "no spell fills the air of the whole picture with its color" {
+    for spell in SPELLS {
+        for folded in [false, true] {
+            for stage in 1u32..5u32 {
+                let c: Cast = some_cast(spell, folded, stage)
+                c.spots.push(Spot { at: [1.0, 65.0, 8.0], t: 0.3f32 })
+                while c.t < c.last {
+                    let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+                    paint_cast(mut out, c)
+                    let air: f32 = 0.0f32
+                    for l in out {
+                        if l.power <= 0.0f32 { continue }
+                        assert l.power * l.haze <= 1.01f32 * AIR && l.haze * l.reach < 3.0f32
+                        air += l.power * l.haze
+                    }
+                    assert air <= 1.01f32 * AIR_ALL
+                    c.t += 0.05f32
+                }
+            }
+        }
+    }
+}
+
+test "a Dawnfall never takes light away" {
+    for stage in 0u32..4u32 {
+        let c: Cast = some_cast(.Dawn, false, stage)
+        while c.t < c.last {
+            let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+            paint_dawn(mut out, c)
+            for l in out {
+                assert l.power >= 0.0f32
+            }
+            c.t += 0.03f32
+        }
+    }
+}
+
+test "the warm lamps stay clear of a hill beside a lake" {
+    let size: f32 = dawn_size(1u32)
+    let c: Cast = some_cast(.Dawn, false, 1u32)
+    c.ground = Vec.new<([f64; 3], f32)>()
+    // Flat water out to twice the crater, then land that is 14 blocks higher on one side.
+    c.land = Vec.new<f32>()
+    for k in 0u64..LAND_RINGS {
+        for i in 0u64..LAND_WAYS { c.land.push(if LAND_AT[k] > 1.5f32 && i < LAND_WAYS / 2u64 { 14.0f32 } else { 0.0f32 }) }
+    }
+    c.t = DAWN_LANDS + 0.5f32
+    let over: u32 = 0u32
+    for seed in 0u32..24u32 {
+        c.seed = seed
+        let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+        paint_dawn(mut out, c)
+        for l in out {
+            if l.power > 100.0f32 && l.soft >= 6.0f32 && l.pos[2u64] > c.to[2u64] + 1.0 {
+                over += 1u32
+                assert l.pos[1u64] - c.to[1u64] > 14.0 + 8.0
+            }
+        }
+    }
+    assert over > 0u32
+}
+
+test "the guard for the eye holds a very soft lamp by light and haze together" {
+    let eye: [f64; 3] = [0.0, 66.0, 0.0]
+    let l: marrow.Light = lamp([0.0, 76.0, 0.0], [1.0f32; 3], 1.0f32, 90.0f32, 1000000.0f32)
+    l.soft = 180.0f32
+    let some: Vec<marrow.Light> = Vec.new<marrow.Light>()
+    some.push(l)
+    soften(mut some, eye, false)
+    assert some[0u64].power * some[0u64].haze <= GLARE_MAX * GLARE_MAX * 0.04f32 * 104.1f32
+}
+
+// A save store that answers every question for a book with `answer` and takes nothing.
+priv layer Shut(answer: i64): marrow.Save needs { marrow.Save } {
+    fn save_blob(_key: u64, _data: [u8]) -> bool { false }
+    fn load_blob(_key: u64, mut _out: [u8]) -> i64 { answer }
+    fn mark_dirty() {}
+    fn cfg_get(_key: str, fallback: str) -> str { fallback.clone() }
+    fn cfg_set(_key: str, _val: str) {}
+    ..
+}
+
+priv fn a_real_book() -> Book {
+    let b: Book = Book.empty()
+    b.awake = true
+    b.rank[0u64] = 3u32
+    b.rank[6u64] = 2u32
+    b.mastery[0u64] = 5.0f32
+    b.total = 90.0f32
+    b
+}
+
+priv fn on_disk(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: u64) -> Vec<u8> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<u8>>(sim, |mut s: marrow.SimState| -> Vec<u8> {
+        let out: Vec<u8> = Vec.new<u8>()
+        if s.save_blobs.get_view(key) is .Some(raw) { for b in raw.view_of() { out.push(b) } }
+        out
+    })
+}
+
+priv fn put_on_disk(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: u64, raw: [u8]) {
+    let copy: Vec<u8> = Vec.new<u8>()
+    for b in raw { copy.push(b) }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.save_blobs.insert(key, copy.clone()) })
+}
+
+priv fn key_of(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    provide { marrow.SimHost(sim) } {
+        let (high, low): (u64, u64) = marrow.WorldRead.player_uuid(ME) ?? (0u64, 0u64)
+        mix_key(high, low)
+    }
+}
+
+@overflow(wrap)
+priv fn mix_key(high: u64, low: u64) -> u64 { BOOK_KEY ^ (high * 0x9E37_79B9_7F4A_7C15u64) ^ low }
+
+test "a book that cannot be read yet gives no seat and no answer, and is there once it can" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let key: u64 = key_of(sim)
+    let real: Vec<u8> = Book.pack(a_real_book())
+    put_on_disk(sim, key, real)
+    let k: Keeper = keeper_new()
+    for answer in [-2i64, -7i64] {
+        provide { marrow.SimHost(sim) } { provide { Shut(answer) } { greet(mut k, ME, 1u32) } }
+        assert k.seats.len() == 0u64
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() }) == 0u64
+    }
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 1u32) }
+    assert k.seats.len() == 1u64 && k.seats[0u64].book.rank[0u64] == 3u32 && k.seats[0u64].book.rank[6u64] == 2u32
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() }) == 1u64
+    assert on_disk(sim, key) == real
+}
+
+test "a player without a book gets an empty one, and it is saved" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let k: Keeper = keeper_new()
+    provide { marrow.SimHost(sim) } {
+        greet(mut k, ME, 1u32)
+        assert k.seats.len() == 1u64 && !k.seats[0u64].book.awake
+        k.seats[0u64].book = a_real_book()
+        note_change(mut k.seats[0u64])
+        let _ = keep(mut k.seats[0u64])
+    }
+    assert on_disk(sim, key_of(sim)) == Book.pack(a_real_book())
+}
+
+test "a damaged book is laid aside before a new one is begun, and never lost" {
+    for how in 0u32..3u32 {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+        defer { marrow.sim_close(move sim) }
+        let key: u64 = key_of(sim)
+        let raw: Vec<u8> = Book.pack(a_real_book())
+        // A number that is none, a book cut short, and one with more behind it.
+        if how == 0u32 { wire.put_u32_le(mut raw.view_of_mut(), 12u64, std.f32.NAN.to_bits()) }
+        if how == 1u32 { raw = raw.slice(0u64, 40u64).clone() }
+        if how == 2u32 { for i in 0u8..30u8 { raw.push(i) } }
+        put_on_disk(sim, key, raw)
+        let k: Keeper = keeper_new()
+        provide { marrow.SimHost(sim) } {
+            greet(mut k, ME, 1u32)
+            assert k.seats.len() == 1u64
+            note_change(mut k.seats[0u64])
+            let _ = keep(mut k.seats[0u64])
+        }
+        // Somewhere every byte of it is still there.
+        let kept: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            let n: u32 = 0u32
+            for one in s.save_blobs.values() { if one == raw { n += 1u32 } }
+            n
+        })
+        assert kept == 1u32
+    }
+}
+
+test "a book from a newer version is not written over" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let key: u64 = key_of(sim)
+    let raw: Vec<u8> = Book.pack(a_real_book())
+    wire.put_u32_le(mut raw.view_of_mut(), 0u64, 2u32)
+    put_on_disk(sim, key, raw)
+    let k: Keeper = keeper_new()
+    provide { marrow.SimHost(sim) } {
+        greet(mut k, ME, 1u32)
+        // They may play all the same.
+        assert k.seats.len() == 1u64
+        note_change(mut k.seats[0u64])
+        let _ = keep(mut k.seats[0u64])
+    }
+    assert on_disk(sim, key) == raw
+}
+
+test "a seat from another world never writes its book into this one" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let key: u64 = key_of(sim)
+    let k: Keeper = keeper_new()
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 1u32) }
+    note_change(mut k.seats[0u64])
+    // The world is another one now, with a book of its own.
+    let real: Vec<u8> = Book.pack(a_real_book())
+    put_on_disk(sim, key, real)
+    provide { marrow.SimHost(sim) } { let _ = keep(mut k.seats[0u64]) }
+    assert on_disk(sim, key) == real
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 2u32) }
+    assert k.seats.len() == 1u64 && k.seats[0u64].book.rank[0u64] == 3u32
+}
+
+test "who comes back at once under a new number finds what they had just learned" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let k: Keeper = keeper_new()
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 1u32) }
+    k.seats[0u64].book = a_real_book()
+    note_change(mut k.seats[0u64])
+    // The same person, another number.
+    let again: u32 = ME + 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, again, 0i32, marrow.Vec3d { x: 0.0, y: -EYE, z: 0.0 })
+    let (high, low): (u64, u64) = provide { marrow.SimHost(sim) } { marrow.WorldRead.player_uuid(ME) ?? (0u64, 0u64) }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        for i in 0u64..s.players.len() {
+            if s.players[i].id == again {
+                s.players[i].uuid_hi = high
+                s.players[i].uuid_lo = low
+            }
+        }
+    })
+    provide { marrow.SimHost(sim) } { greet(mut k, again, 2u32) }
+    assert k.seats.len() == 1u64 && k.seats[0u64].id == again && k.seats[0u64].book.rank[0u64] == 3u32
+}
+
+test "a seat whose book cannot be saved right now waits before it is given up" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let k: Keeper = keeper_new()
+    provide { marrow.SimHost(sim) } { greet(mut k, ME, 1u32) }
+    k.seats[0u64].book = a_real_book()
+    note_change(mut k.seats[0u64])
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.players.clear() })
+    provide { marrow.SimHost(sim) } { provide { Shut(-2i64) } { for _ in 0u32..5u32 { let_go(mut k) } } }
+    assert k.seats.len() == 1u64
+    provide { marrow.SimHost(sim) } { let_go(mut k) }
+    assert k.seats.len() == 0u64
+    let saved: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        for one in s.save_blobs.values() { if one == Book.pack(a_real_book()) { return true } }
+        false
+    })
+    assert saved
+}
+
+test "a cast while the book cannot be read is answered, and changes nothing" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    let a: Ask = Ask { session: 5u32, number: 3u32, spell: .Lance, folded: false, stage: 1u32, seed: 1u32, miss: 0.1f32, from: [0.0; 3], to: [0.0, 0.0, 9.0], dir: [0.0f32, 0.0f32, 1.0f32], normal: [0.0f32, 0.0f32, -1.0f32], hit: false }
+    marrow.sim_push_packet(sim, marrow.channel_hash(TO_SERVER), ME, Ask.pack(a))
+    provide { marrow.SimHost(sim) } { provide { Shut(-2i64) } { on_net_c2s() } }
+    let sent: Vec<marrow.SentPacket> = std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SentPacket>>(sim, |mut s: marrow.SimState| -> Vec<marrow.SentPacket> {
+        std.mem.replace<Vec<marrow.SentPacket>>(mut s.sent, Vec.new<marrow.SentPacket>())
+    })
+    let lost: u32 = 0u32
+    for p in sent {
+        if Word.unpack(p.payload) is .Some(w) {
+            assert w.why == .Lost && w.num == 5u32 && w.extra == 3u32
+            lost += 1u32
+        }
+    }
+    assert lost == 1u32 && marrow.sim_take_acts(sim).len() == 0u64
+}
+
+// A world that has no local player yet: nothing that is sent goes out.
+priv layer Mute: marrow.Net needs { marrow.Net } {
+    fn send_server(_channel: u64, _payload: [u8]) -> bool { false }
+    fn send_player(_player_id: u32, _channel: u64, _payload: [u8]) -> bool { false }
+    fn send_tracking(_dim: i32, _cx: i32, _cz: i32, _channel: u64, _payload: [u8]) -> bool { false }
+    fn recv(_channel: u64, mut _out: [u8]) -> Option<(u32, u32)> { .None }
+    // What the mod does not use. Another way to send belongs above.
+    ..
+}
+
+priv fn a_seal(spell: Spell) -> Rune {
+    Rune {
+        plane: Plane.facing([0.0, 66.0, 2.0], [0.0f32, 0.0f32, -1.0f32]), spell: .Some(spell), t: 0.0f32, strength: 1.0f32, drawn: cut(outline(spell)), ideal: cut(outline(spell))
+        ring: [0.0f32, 0.0f32], seed: 7u32, cast: false, held: false, wait: 0.0f32, stage: 1u32, room: 4u32, day: 1.0f32
+    }
+}
+
+test "a greeting that was not sent does not count" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let s: Live = Live.new()
+    let box: u64 = s.outbox
+    defer { let _: bool = std.hot.try_box_drop<Outbox>(box) }
+    provide { marrow.SimHost(sim) } {
+        provide { OnlyCues(box) } {
+            provide { Mute } { for _ in 0u32..400u32 { greet_server(mut s, 0.05f32) } }
+            // Still nothing is known about this server, and nobody has given up.
+            assert s.greets == 0u32 && !s.alone
+            for _ in 0u32..10u32 { greet_server(mut s, 0.05f32) }
+        }
+    }
+    assert s.greets == 1u32
+}
+
+test "a cast that was not sent did not happen" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let e: Eye = Eye { pos: [0.0, 66.0, 0.0], dir: [0.0f32, 0.0f32, 1.0f32], dim: 0i32 }
+    let s: Live = Live.new()
+    let box: u64 = s.outbox
+    defer { let _: bool = std.hot.try_box_drop<Outbox>(box) }
+    s.session = 3u32
+    s.number = 4u32
+    s.here = true
+    s.book = a_real_book()
+    s.book.ink = 50.0f32
+    let r: Rune = a_seal(.Lance)
+    let again: Rune = a_seal(.Lance)
+    provide { marrow.SimHost(sim) } {
+        provide { OnlyCues(box) } {
+            provide { Mute } { cast(mut s, mut r, e, .Lance) }
+            // Its number is used up all the same.
+            assert s.number == 5u32 && s.casts.len() == 0u64 && s.book.ink == 50.0f32 && s.rested[0u64] == 9.0f32
+            // Its rune falls apart like one that was drawn wrong, and the player is told.
+            assert !r.cast && r.spell is .None && outbox_cues(box).len() == 1u64
+            cast(mut s, mut again, e, .Lance)
+        }
+    }
+    assert again.cast && s.number == 6u32 && s.casts.len() == 1u64 && s.book.ink < 50.0f32 && s.casts[0u64].id == 6u32
+    // If the first one went out after all, the server has heard number 5. The next cast is still new to it.
+    let asks: u32 = 0u32
+    for p in std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SentPacket>>(sim, |mut st: marrow.SimState| -> Vec<marrow.SentPacket> {
+        std.mem.replace<Vec<marrow.SentPacket>>(mut st.sent, Vec.new<marrow.SentPacket>())
+    }) {
+        if Ask.unpack(p.payload) is .Some(a) {
+            asks += 1u32
+            assert !is_stale(3u32, 5u32, a)
+        }
+    }
+    assert asks == 1u32
+    // Nor does it say anything about the server when it was thought not to know Arcana.
+    s.alone = true
+    s.here = false
+    let third: Rune = a_seal(.Lance)
+    provide { marrow.SimHost(sim) } { provide { OnlyCues(box) } { provide { Mute } { cast(mut s, mut third, e, .Lance) } } }
+    assert s.wonder == 0.0f32 && s.number == 7u32 && s.casts.len() == 1u64
+}
+
+test "a seal that was not shown is shown as soon as it can be" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_SURVIVAL, 0u32)
+    defer { marrow.sim_close(move sim) }
+    let e: Eye = Eye { pos: [0.0, 66.0, 0.0], dir: [0.0f32, 0.0f32, 1.0f32], dim: 0i32 }
+    let s: Live = Live.new()
+    let box: u64 = s.outbox
+    defer { let _: bool = std.hot.try_box_drop<Outbox>(box) }
+    s.session = 3u32
+    s.here = true
+    s.runes.push(a_seal(.Lance))
+    provide { marrow.SimHost(sim) } {
+        provide { Mute } { share(mut s, e, 0.05f32) }
+        assert s.shown is .None
+        share(mut s, e, 0.05f32)
+        assert s.shown is .Some(_)
+        // Nor is it forgotten that it has to be put out.
+        s.runes.clear()
+        provide { Mute } { share(mut s, e, 0.05f32) }
+        assert s.shown is .Some(_)
+        share(mut s, e, 0.05f32)
+        assert s.shown is .None
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 { st.sent.len() }) == 2u64
+}
+
+test "the land around a Dawnfall is looked at bit by bit, and all of it long before it lands" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    let _: u64 = pictures_unheard(sim, 1u32)
+    let root: Option<Root> = provide { marrow.SimHost(sim) } { roots(false) }
+    let .Some(r) = root else {
+        assert false
+        return
+    }
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        s.casts.push(some_cast(.Dawn, false, 4u32))
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+    let had: u64 = 0u64
+    let pictures: u32 = 0u32
+    while had < LAND_WAYS * LAND_RINGS {
+        let _: u64 = pictures_unheard(sim, 1u32)
+        pictures += 1u32
+        assert pictures < 12u32
+        if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+            let s: Live = move value
+            // Never more than one distance at a time.
+            assert s.casts.len() == 1u64 && s.casts[0u64].land.len() <= had + LAND_WAYS && s.casts[0u64].t < 0.5f32 * DAWN_LANDS
+            had = s.casts[0u64].land.len()
+            let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+        }
+    }
+    // Nothing was hit in this empty world, which must not leave a hole in the ground.
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        for h in s.casts[0u64].land { assert std.f32.abs(h) < 1000.0f32 }
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+}
+
+// A husk with its feet at `z` blocks in front of the eye and `x` beside it, on ground 1.6 blocks below.
+priv fn a_husk(x: f64, z: f64) -> Body { Body { low: [x - 0.3, -EYE, z - 0.3], high: [x + 0.3, 1.95 - EYE, z + 0.3] } }
+
+priv fn toward(p: [f64; 3]) -> [f32; 3] { unit(between([0.0, 0.0, 0.0], p)) }
+
+// Flat ground as far as the aim goes, just under the feet.
+priv fn flat_ground(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(sim) } {
+        for z in -2i32..70i32 {
+            for x in -3i32..4i32 { marrow.WorldWrite.set_block(0i32, x, -3i32, z, 1u32) }
+        }
+    }
+}
+
+priv fn aimed(spell: Spell, stage: u32, dir: [f32; 3]) -> Ask {
+    Ask { session: 1u32, number: 1u32, spell, folded: false, stage, seed: 1u32, miss: 0.1f32, from: [0.0, 0.0, 1.0], to: [0.0, -2.0, 60.0], normal: [0.0f32, 1.0f32, 0.0f32], dir, hit: true }
+}
+
+test "a spell goes to the foe under the crosshair and not to the hill behind it" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    flat_ground(sim)
+    provide { marrow.SimHost(sim) } {
+        // At the body, 13 blocks away, on flat ground.
+        let dir: [f32; 3] = toward([0.0, -0.7, 13.0])
+        for spell in [Spell.Storm, Spell.Dawn] {
+            for stage in [1u32, 2u32] {
+                let a: Ask = aimed(spell, stage, dir)
+                let hit: bool = onto(mut a, [0.0, 0.0, 0.0], 0i32, [a_husk(0.0, 14.5)])
+                assert hit && a.to[2u64] == 14.5 && std.f64.abs(a.to[1u64] + (if spell == .Dawn { 2.0 } else { EYE })) < 0.001
+            }
+        }
+        for stage in [1u32, 2u32] {
+            let a: Ask = aimed(.Storm, stage, dir)
+            assert onto(mut a, [0.0, 0.0, 0.0], 0i32, [a_husk(0.0, 13.0)]) && a.to[2u64] == 13.0 && a.hit
+            // A Quietfall would open far behind a foe that is near.
+            let q: Ask = aimed(.Quiet, stage, toward([0.0, -0.7, 5.0]))
+            assert onto(mut q, [0.0, 0.0, 0.0], 0i32, [a_husk(0.0, 5.0)]) && q.to[2u64] == 5.0
+        }
+        // What does not go to a place keeps its goal, and so does every spell without a foe.
+        for spell in SPELLS {
+            let a: Ask = aimed(spell, 1u32, dir)
+            if !seeks(spell, false) { assert !onto(mut a, [0.0, 0.0, 0.0], 0i32, [a_husk(0.0, 13.0)]) }
+            a.folded = true
+            assert !onto(mut a, [0.0, 0.0, 0.0], 0i32, [a_husk(0.0, 13.0)])
+            a.folded = false
+            assert !onto(mut a, [0.0, 0.0, 0.0], 0i32, [])
+            assert a.to[2u64] == 60.0
+        }
+    }
+}
+
+test "of two foes the one nearer to the crosshair is meant, and of two under it the one in front" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    provide { marrow.SimHost(sim) } {
+        let eye: [f64; 3] = [0.0, 0.0, 0.0]
+        // The near one is 0.2 beside the line, the far one is on it.
+        let dir: [f32; 3] = toward([0.0, -0.5, 20.0])
+        let two: Vec<Body> = Vec.new<Body>()
+        two.push(a_husk(0.5, 6.0))
+        two.push(a_husk(0.0, 20.0))
+        let .Some(far_one) = foe_meant(0i32, eye, dir, 0.0f32, 32.0f32, two) else {
+            assert false
+            return
+        }
+        assert far_one.low[2u64] > 19.0
+        two.push(a_husk(0.1, 12.0))
+        let .Some(front) = foe_meant(0i32, eye, dir, 0.0f32, 32.0f32, two) else {
+            assert false
+            return
+        }
+        assert front.low[2u64] > 11.0 && front.low[2u64] < 12.0
+        // Out of reach, or nearer than a great spell looks.
+        assert foe_meant(0i32, eye, dir, 0.0f32, 5.0f32, two) is .None
+        assert foe_meant(0i32, eye, dir, 25.0f32, 32.0f32, two) is .None
+    }
+}
+
+test "just beside a foe the ground is meant, and nobody behind the eye is" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    provide { marrow.SimHost(sim) } {
+        let eye: [f64; 3] = [0.0, 0.0, 0.0]
+        let foes: [Body; 1] = [a_husk(0.0, 13.0)]
+        // Its side is 0.3 from its middle, and the slack is 0.35.
+        assert foe_meant(0i32, eye, toward([0.6, -0.7, 12.7]), 0.0f32, 32.0f32, foes) is .Some(_)
+        assert foe_meant(0i32, eye, toward([0.75, -0.7, 12.7]), 0.0f32, 32.0f32, foes) is .None
+        assert foe_meant(0i32, eye, toward([-0.75, -0.7, 12.7]), 0.0f32, 32.0f32, foes) is .None
+        // The ground three blocks in front of it.
+        assert foe_meant(0i32, eye, toward([0.0, -EYE, 9.7]), 0.0f32, 32.0f32, foes) is .None
+        assert foe_meant(0i32, eye, toward([0.0, 0.7, -13.0]), 0.0f32, 32.0f32, foes) is .None
+    }
+}
+
+test "a wall hides a foe, grass does not, and the next one is meant instead" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_sim()
+    defer { marrow.sim_close(move sim) }
+    marrow.sim_register_block_state(sim, 1u32, "minecraft:stone", true, 0u32, 1.5f32, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])
+    marrow.sim_register_block_state(sim, 2u32, "minecraft:short_grass", true, 0u32, 0.0f32, [])
+    provide { marrow.SimHost(sim) } {
+        let eye: [f64; 3] = [0.5, 0.5, 0.0]
+        let foes: Vec<Body> = Vec.new<Body>()
+        foes.push(Body { low: [0.2, -1.0, 12.7], high: [0.8, 0.95, 13.3] })
+        let dir: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+        for z in 4i32..9i32 { marrow.WorldWrite.set_block(0i32, 0i32, 0i32, z, 2u32) }
+        assert foe_meant(0i32, eye, dir, 0.0f32, 32.0f32, foes) is .Some(_)
+        marrow.WorldWrite.set_block(0i32, 0i32, 0i32, 10i32, 1u32)
+        assert foe_meant(0i32, eye, dir, 0.0f32, 32.0f32, foes) is .None
+        // One in front of the wall, a little off the line.
+        foes.push(Body { low: [0.7, -1.0, 7.7], high: [1.3, 0.95, 8.3] })
+        let .Some(b) = foe_meant(0i32, eye, dir, 0.0f32, 32.0f32, foes) else {
+            assert false
+            return
+        }
+        assert b.low[2u64] == 7.7
+    }
+}
+
+test "when the server means another foe the picture goes there" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    defer {
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+    let _: u64 = pictures_unheard(sim, 1u32)
+    let root: Option<Root> = provide { marrow.SimHost(sim) } { roots(false) }
+    let .Some(r) = root else {
+        assert false
+        return
+    }
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        s.casts.push(some_cast(.Dawn, false, 1u32))
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+    let word: Word = Word { why: .Land, who: ME, spell: .Dawn, num: 1u32, at: [7.0, 60.0, 21.0], book: Book.empty() }
+    provide { marrow.SimHost(sim) } { hear_as_me(r, word) }
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        assert s.casts.len() == 1u64 && s.casts[0u64].to[2u64] == 21.0 && s.casts[0u64].mark < 0.0f32 && s.casts[0u64].land.len() == 0u64
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+}
+
+// The client hears `m`, and is the one it is about.
+priv fn hear_as_me(r: Root, m: Word) needs { marrow.Core, marrow.Net, marrow.Gpu, marrow.WorldRead } {
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        s.me = m.who
+        let e: Eye = eye()
+        let box: u64 = s.outbox
+        provide { IntoOutbox(box) } { hear_word(mut s, e, m) }
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+}
+
+test "a damaged book gives no endless ink" {
+    let b: Book = Book.empty()
+    b.ink = 1.0e30f32
+    let raw: Vec<u8> = Book.pack(b)
+    let .Some(c) = Book.unpack(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert c.ink == ink_room(c)
+    for bad in 0u32..3u32 {
+        let d: Book = Book.empty()
+        if bad == 0u32 { d.ink = -1.0f32 } else if bad == 1u32 { d.total = -1.0f32 } else { d.mastery[3u64] = -1.0f32 }
+        let torn: Vec<u8> = Book.pack(d)
+        assert Book.unpack(torn.view_of()) is .None
+    }
+}

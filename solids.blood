@@ -1,0 +1,919 @@
+namespace arcana
+
+// The solid half of every spell: what it is made of. `spells` and `skies` have the light for it.
+//
+// Each spell has one body, one place where it touches the world, and something that it leaves there.
+
+/// The dark of a rift and of the deep.
+priv const VOID: u32 = 0x07030Du32
+
+/// Builds one spell. `day` is how bright the world is, `0..1`: what does not shine by itself is no brighter.
+pub fn build_cast(mut out: Vec<Piece>, c: Cast, day: f32) {
+    if c.t <= 0.0f32 { return }
+    let from: u64 = out.len()
+    match c.spell {
+        .Lance => if c.folded { build_prism(mut out, c) } else { build_lance(mut out, c) },
+        .Quiet => if c.folded { build_undertow(mut out, c) } else { build_quiet(mut out, c) },
+        .Ward => if c.folded { build_mend(mut out, c) } else { build_ward(mut out, c) },
+        .Cinder => build_cinder(mut out, c, day),
+        .Sky => if c.folded { build_blink(mut out, c) } else { build_sky(mut out, c) },
+        .Storm => if c.folded { build_static(mut out, c) } else { build_storm(mut out, c) },
+        .Dawn => if c.folded { build_noon(mut out, c) } else { build_dawn(mut out, c) },
+    }
+    let light: f32 = 0.24f32 + 0.76f32 * math.clamp01(day)
+    let left: f32 = if c.cut >= 0.0f32 { 1.0f32 - part(c.cut, 0.0f32, CUT) } else { 1.0f32 }
+    // For who wants fewer flashes nothing is there at once.
+    if c.calm { left *= part(c.t, 0.0f32, 0.35f32) }
+    for i in from..out.len() {
+        if out[i].lit == .Even || out[i].lit == .Shaded { out[i].rgb = blend(0x05060Au32, out[i].rgb, light) }
+        if left < 1.0f32 { out[i].size = [out[i].size[0u64] * left, out[i].size[1u64] * left, out[i].size[2u64] * left] }
+    }
+}
+
+// The color of a thing that shines: `0` is hot, `1` the color of the spell, `2` cold, `3` out.
+priv fn heat(spell: Spell, t: f32) -> u32 {
+    let k: [u32; 3] = tones(spell)
+    if t < 1.0f32 { blend(k[0u64], k[1u64], t) } else if t < 2.0f32 { blend(k[1u64], k[2u64], t - 1.0f32) } else { blend(k[2u64], 0x14100Fu32, t - 2.0f32) }
+}
+
+// Where the feet of the caster are.
+priv fn feet_of(c: Cast) -> [f64; 3] { [c.caster[0u64], c.caster[1u64] - 1.62, c.caster[2u64]] }
+
+// ---------------------------------------------------------------------------
+// Lance: a spear of solid light. It drives into the wall, breaks pieces out, and the hole stays hot.
+// ---------------------------------------------------------------------------
+
+/// Seconds that the spear stands after it has struck.
+pub fn lance_holds(stage: u32) -> f32 { pick(stage, [0.08f32, 0.14f32, 0.28f32, 1.35f32]) }
+
+/// Seconds from the hand to the goal.
+pub const LANCE_FLIES: f32 = 0.08f32
+
+priv fn build_lance(mut out: Vec<Piece>, c: Cast) {
+    let t: f32 = c.t
+    let s: u32 = c.stage
+    let d: [f32; 3] = between(c.from, c.to)
+    let len: f32 = std.f32.max(std.f32.sqrt(dot(d, d)), 0.1f32)
+    let dir: [f32; 3] = unit(d)
+    let gone: f32 = part(t, LANCE_FLIES + lance_holds(s), LANCE_FLIES + lance_holds(s) + 0.26f32)
+    let full: f32 = pick(s, [4.0f32, 5.0f32, 8.0f32, 22.0f32]) * PX
+    let wide: f32 = whole(full * (1.0f32 - 0.8f32 * gone))
+    let head: f32 = len * part(t, 0.0f32, LANCE_FLIES)
+    let tail: f32 = len * ease_in(gone)
+    if gone < 1.0f32 && head > tail + 0.1f32 {
+        // It is a point where it left the hand, and grows to its full strength.
+        let grow: f32 = std.f32.min(pick(s, [2.0f32, 3.0f32, 5.0f32, 12.0f32]), (head - tail) * 0.5f32)
+        for k in 0u32..4u32 {
+            let a: f32 = tail + grow * k.to_f32() / 4.0f32
+            let b: f32 = if k == 3u32 { head } else { tail + grow * (k.to_f32() + 1.0f32) / 4.0f32 }
+            let w: f32 = std.f32.max(whole(wide * (k.to_f32() + 1.0f32) / 4.0f32), PX)
+            rod(mut out, along(c.from, dir, a), along(c.from, dir, b), w, heat(.Lance, 0.28f32), heat(.Lance, 1.05f32), if s >= 3u32 { 2.0f32 } else { 1.0f32 })
+        }
+    }
+    let hit: f32 = t - LANCE_FLIES
+    if !c.hit || hit <= 0.0f32 { return }
+    // The knot where it struck.
+    let knot: f32 = whole(full * 2.6f32 * (1.0f32 - part(hit, 0.6f32 * lance_holds(s), lance_holds(s) + 0.34f32)))
+    if knot > 0.0f32 {
+        out.push(Piece { kind: .Gem, at: along(c.to, c.normal, 0.02f32), turn: turn_to(c.normal), size: [knot, knot * 1.3f32, knot], skin: WHITE, rgb: heat(.Lance, 0.2f32), lit: .Cut, solid: 1.0f32 })
+    }
+    chips(mut out, c, along(c.to, c.normal, 0.15f32), c.normal, pick(s, [5.0f32, 8.0f32, 13.0f32, 22.0f32]).to_u32(), pick(s, [4.0f32, 5.0f32, 7.0f32, 13.0f32]), hit, std.f32.min(c.last, 3.2f32), pick(s, [2.0f32, 3.0f32, 5.0f32, 10.0f32]), c.soil, c.seed)
+}
+
+// ---------------------------------------------------------------------------
+// Prism: a cut crystal in front of the caster. A white ray goes in, five colors come out, and each ends in its own patch
+// of light.
+// ---------------------------------------------------------------------------
+/// The five colors of a Prism as they are seen.
+pub const HUES: [u32; 5] = [0xFF5540u32, 0xFFC53Cu32, 0x62E070u32, 0x46B4FFu32, 0xA866FFu32]
+
+/// Where the crystal of a Prism hangs.
+pub fn prism_at(c: Cast) -> [f64; 3] {
+    let d: [f32; 3] = unit(between(c.from, c.to))
+    let at: [f64; 3] = along(c.from, d, 0.5f32)
+    [at[0u64], at[1u64] - 0.1, at[2u64]]
+}
+
+/// Where a colored ray of a Prism is seen to end. One that comes down flat onto a meadow ends just over the tips of the
+/// grass, for further on it would only be dots between the blades.
+pub fn ray_ends(c: Cast, i: u64) -> [f64; 3] {
+    let at: [f64; 3] = prism_at(c)
+    let (end, _) = c.ground[i]
+    let fall: f32 = (at[1u64] - end[1u64]).to_f32()
+    if c.grass == 0u32 || fall < 0.2f32 { return end }
+    along(at, between(at, end), std.f32.max(1.0f32 - 0.7f32 / fall, 0.45f32))
+}
+
+priv fn build_prism(mut out: Vec<Piece>, c: Cast) {
+    let t: f32 = c.t
+    let at: [f64; 3] = prism_at(c)
+    let d: [f32; 3] = unit(between(c.from, c.to))
+    let ahead: f32 = std.f32.atan2(d[2u64], d[0u64])
+    let grown: f32 = ease_back(part(t, 0.0f32, 0.12f32)) * (1.0f32 - ease_in(part(t, c.last - 0.35f32, c.last)))
+    let tall: f32 = 0.95f32 * grown
+    if tall > 0.03f32 {
+        out.push(Piece { kind: .Gem, at, turn: turn_around(ahead + TAU / 8.0f32), size: [0.5f32 * grown, tall, 0.5f32 * grown], skin: WHITE, rgb: 0xE6FAFFu32, lit: .Cut, solid: 1.0f32 })
+    }
+    let gone: f32 = part(t, 0.62f32, 0.95f32)
+    let left: f32 = 1.0f32 - gone
+    if t > 0.06f32 && left > 0.0f32 {
+        // Out of the hand of the caster, and far enough from their eyes that it does not lie across the view.
+        let hand: [f64; 3] = along([c.caster[0u64], c.caster[1u64] - 0.65, c.caster[2u64]], d, 0.95f32)
+        beam(mut out, along(hand, [-d[2u64], 0.0f32, d[0u64]], 0.32f32), at, left, c.look, 0xBFE6FFu32)
+    }
+    for i in 0u64..c.ground.len() {
+        let end: [f64; 3] = ray_ends(c, i)
+        let k: u64 = i % 5u64
+        let run: f32 = part(t, 0.10f32 + 0.03f32 * k.to_f32(), 0.20f32 + 0.03f32 * k.to_f32())
+        if run > 0.0f32 && left > 0.0f32 {
+            let way: [f32; 3] = between(at, end)
+            beam(mut out, along(at, way, 0.06f32), along(at, way, std.f32.max(run, 0.08f32)), left, c.look, HUES[k])
+        }
+    }
+}
+
+// A ray of light: a thread one pixel thick, and around it a soft band of its color that gets thin with `left`.
+priv fn beam(mut out: Vec<Piece>, a: [f64; 3], b: [f64; 3], left: f32, look: [f64; 3], rgb: u32) {
+    rod(mut out, a, b, PX * std.f32.min(left * 2.0f32, 1.0f32), blend(rgb, 0xFFFFFFu32, 0.45f32), 0u32, 0.0f32)
+    ribbon(mut out, a, b, 6.0f32 * PX * left, look, BEAM, rgb, 0.85f32)
+}
+
+// ---------------------------------------------------------------------------
+// Skystep: air. It has no body, so it is seen by what it moves: the grass goes flat in a ring that runs outwards, dust
+// lifts off the ground, and leaves are drawn up behind the one who leaps.
+// ---------------------------------------------------------------------------
+
+priv fn build_sky(mut out: Vec<Piece>, c: Cast) {
+    let s: u32 = c.stage
+    gust(mut out, c, c.foot, c.t, pick(s, [0.8f32, 1.0f32, 1.3f32, 1.9f32]), c.seed)
+    if c.mark >= 0.0f32 {
+        let big: f32 = pick(s, [1.0f32, 1.0f32, 2.0f32, 4.0f32])
+        gust(mut out, c, c.to, c.t - c.mark, big, c.seed + 5u32)
+        chips(mut out, c, [c.to[0u64], c.to[1u64] + 0.3, c.to[2u64]], [0.0f32, 1.0f32, 0.0f32], 12u32, 5.0f32 + 2.0f32 * big, c.t - c.mark, 2.2f32, 3.0f32 + 2.0f32 * big, c.soil, c.seed + 6u32)
+    }
+    rushes(mut out, c)
+    // Where the caster went: as far as it is from the eyes of the one who leaps.
+    let end: [f64; 3] = c.foot
+    for i in 0u64..std.num.min<u64>(c.spots.len(), 14u64) {
+        let near: [f32; 3] = between(c.spots[i].at, c.caster)
+        if dot(near, near) < 6.0f32 { break }
+        end = c.spots[i].at
+    }
+    let gone: f32 = part(c.t, 0.25f32, 0.95f32)
+    ribbon(mut out, c.foot, end, 1.1f32 * (1.0f32 - 0.7f32 * gone), c.look, BEAM_END, heat(.Sky, 0.35f32), 0.8f32 * (1.0f32 - gone))
+    let d: [f32; 3] = between(c.foot, end)
+    let far_up: f32 = std.f32.sqrt(dot(d, d))
+    if far_up > 0.5f32 { leaves(mut out, c, unit(d), far_up) }
+}
+
+// Leaves of grass and trees, as dull as those of the game.
+priv const LEAVES: [u32; 3] = [0x6A8A3Fu32, 0x55733Au32, 0x808F50u32]
+
+// Leaves that the leap draws along: up behind the caster, then they sail down and lie.
+priv fn leaves(mut out: Vec<Piece>, c: Cast, way: [f32; 3], far_up: f32) {
+    if c.t > 3.4f32 { return }
+    for i in 0u32..(10u32 + 4u32 * c.stage) {
+        let own: f32 = c.t - 0.12f32 * chance(c.seed, 300u32 + i)
+        if own <= 0.0f32 { continue }
+        // Some overtake the caster, who sees them so too.
+        let high: f32 = far_up * (0.25f32 + 1.1f32 * chance(c.seed, 320u32 + i))
+        let up: f32 = high * ease_out(own / 0.55f32)
+        let a: f32 = TAU * chance(c.seed, 340u32 + i)
+        let sail: f32 = std.f32.max(own - 0.45f32, 0.0f32)
+        let wide: f32 = 0.25f32 + 0.5f32 * chance(c.seed, 360u32 + i) + 0.7f32 * std.f32.min(sail, 1.5f32)
+        let at: [f64; 3] = along(c.foot, way, up)
+        let sway: f32 = 0.22f32 * std.f32.sin(own * 5.0f32 + a)
+        let x: f64 = at[0u64] + (wide * std.f32.cos(a) + sway).to_f64()
+        let z: f64 = at[2u64] + (wide * std.f32.sin(a) - sway).to_f64()
+        let low: f64 = floor_at(c, x, z) + 0.06
+        let y: f64 = at[1u64] + 0.15 - (2.6f32 * sail * std.f32.min(sail * 1.5f32, 1.0f32)).to_f64()
+        let rests: bool = y <= low
+        let left: f32 = 1.0f32 - part(c.t, 2.6f32, 3.4f32)
+        let turn: [f32; 4] = if rests { turn_around(a) } else { tumble([std.f32.cos(a), 0.0f32, std.f32.sin(a)], 0.7f32 * std.f32.sin(own * 5.0f32 + a)) }
+        let one: Piece = plain(.Block, [x, std.f64.max(y, low), z], turn, [whole(3.0f32 * PX * left), 0.5f32 * PX, whole(2.0f32 * PX * left)], LEAVES[(i % 3u32).to_u64()])
+        one.lit = .Shaded
+        if one.size[2u64] > 0.0f32 { out.push(one) }
+    }
+}
+
+// What the wind of the leap tears past the one who leaps: down along the edges of their view for as long as they rise.
+priv fn rushes(mut out: Vec<Piece>, c: Cast) {
+    let strong: f32 = part(c.t, 0.04f32, 0.12f32) * (1.0f32 - part(c.t, 1.0f32, 1.5f32))
+    if strong <= 0.0f32 || c.mark >= 0.0f32 { return }
+    for i in 0u32..36u32 {
+        let a: f32 = TAU * (i.to_f32() * 5.0f32 + 0.7f32 * chance(c.seed, 400u32 + i)) / 36.0f32
+        let off: f32 = 1.3f32 + 1.3f32 * chance(c.seed, 430u32 + i)
+        let way: f32 = chance(c.seed, 460u32 + i) + c.t * (1.5f32 + 0.6f32 * chance(c.seed, 490u32 + i))
+        // From above the head down past the feet, and again.
+        let down: f32 = 7.0f32 - 9.5f32 * (way - std.f32.floor(way))
+        let at: [f64; 3] = [c.caster[0u64] + (off * std.f32.cos(a)).to_f64(), c.caster[1u64] + down.to_f64(), c.caster[2u64] + (off * std.f32.sin(a)).to_f64()]
+        if i % 3u32 == 0u32 {
+            out.push(clod(at, tumble([std.f32.cos(a), 0.0f32, std.f32.sin(a)], 6.0f32 * c.t + a), [1.2f32 * PX * strong, 1.2f32 * PX * strong, 1.2f32 * PX * strong], c.soil[1u64], c.seed + i))
+        } else {
+            let one: Piece = plain(.Block, at, tumble([std.f32.cos(a), 0.0f32, std.f32.sin(a)], 5.0f32 * c.t + 2.0f32 * a), [2.0f32 * PX * strong, 0.4f32 * PX, 1.2f32 * PX * strong], LEAVES[((i / 3u32) % 3u32).to_u64()])
+            one.lit = .Shaded
+            out.push(one)
+        }
+    }
+}
+
+// Loose ground is a little paler than that which lies.
+priv fn dusty(soil: [u32; 3]) -> [u32; 3] { [blend(soil[0u64], 0xEFE6D0u32, 0.35f32), blend(soil[0u64], 0xEFE6D0u32, 0.15f32), soil[1u64]] }
+
+// The ring of wind that a leap or a landing sends over the floor.
+priv fn gust(mut out: Vec<Piece>, c: Cast, at: [f64; 3], t: f32, big: f32, seed: u32) {
+    if t <= 0.0f32 || t > 3.4f32 { return }
+    let slow: f32 = std.f32.sqrt(big)
+    let rad: f32 = 0.55f32 + 3.4f32 * big * ease_out(part(t, 0.0f32, 0.75f32 * slow))
+    // The front of the ring is a closed roll of dust: every puff is deep in the next one.
+    let runs: f32 = part(t, 0.02f32, 0.85f32 * slow)
+    let thick: f32 = PX * (4.0f32 + 3.0f32 * slow) * (1.0f32 - runs * runs)
+    if runs > 0.0f32 && runs < 1.0f32 {
+        let many: u32 = std.num.min<u32>((TAU * rad / (0.75f32 * thick + PX)).to_u32() + 1u32, 110u32)
+        for i in 0u32..many {
+            let a: f32 = TAU * (i.to_f32() + 0.4f32 * chance(seed, 580u32 + i)) / many.to_f32()
+            let x: f64 = at[0u64] + (rad * std.f32.cos(a)).to_f64()
+            let z: f64 = at[2u64] + (rad * std.f32.sin(a)).to_f64()
+            let .Some(y) = floor_known(c, x, z) else { continue }
+            heap(mut out, [x, y, z], heap_new(a, seed * 89u32 + i, 0.0f32, 0.0f32), thick * (0.8f32 + 0.5f32 * chance(seed, 800u32 + i)), dusty(c.soil))
+        }
+    }
+    // Behind it dust in single puffs, each at its own distance: it lifts, gets smaller and is gone.
+    for i in 0u32..(6.0f32 + 4.0f32 * big).to_u32() {
+        let q: f32 = part(t, 0.10f32 * chance(seed, 500u32 + i), (0.55f32 + 0.35f32 * chance(seed, 520u32 + i)) * slow)
+        if q <= 0.0f32 || q >= 1.0f32 { continue }
+        let a: f32 = TAU * chance(seed, 540u32 + i)
+        let off: f32 = 0.4f32 + (1.2f32 + 1.9f32 * chance(seed, 560u32 + i)) * big * ease_out(q)
+        let x: f64 = at[0u64] + (off * std.f32.cos(a)).to_f64()
+        let z: f64 = at[2u64] + (off * std.f32.sin(a)).to_f64()
+        let .Some(y) = floor_known(c, x, z) else { continue }
+        heap(mut out, [x, y + (0.55f32 * slow * q).to_f64(), z], heap_new(a, seed * 97u32 + i, 0.0f32, 0.0f32), PX * (2.0f32 + 2.5f32 * slow) * (1.0f32 - q * q), dusty(c.soil))
+    }
+    // Grass lies flat, all of it away from the middle. At the front of the ring it is still on its way down, and at the
+    // end it gets up again.
+    let blades: u32 = (64.0f32 * std.f32.min(big, 2.5f32)).to_u32()
+    for i in 0u32..blades {
+        let a: f32 = TAU * chance(seed, 700u32 + i)
+        let off: f32 = (0.5f32 + 3.2f32 * std.f32.sqrt((i.to_f32() + 0.5f32) / blades.to_f32())) * big
+        if off > rad { continue }
+        let x: f64 = at[0u64] + (off * std.f32.cos(a)).to_f64()
+        let z: f64 = at[2u64] + (off * std.f32.sin(a)).to_f64()
+        // Only where grass grows.
+        if !green_at(c, x, z) { continue }
+        let .Some(y) = floor_known(c, x, z) else { continue }
+        let tilt: f32 = 0.10f32 + 0.8f32 * (1.0f32 - part(rad - off, 0.0f32, 0.8f32)) * (1.0f32 - part(t, 0.4f32, 0.8f32)) + 1.6f32 * part(t, 2.2f32, 3.0f32)
+        lying(mut out, [x, y + 0.04, z], [std.f32.cos(a), tilt, std.f32.sin(a)], PRESSED, 1.0f32 - part(t, 2.6f32, 3.3f32))
+    }
+}
+
+// Grass that lies on the floor and points along `way`.
+priv fn lying(mut out: Vec<Piece>, foot: [f64; 3], way: [f32; 3], skin: [u16; 4], shown: f32) {
+    let up: [f32; 3] = unit(way)
+    let right: [f32; 3] = unit(cross(up, [0.0f32, 1.0f32, 0.0f32]))
+    card(mut out, foot, right, up, skin, shown, 0xFFFFFFu32, .Even)
+}
+
+// ---------------------------------------------------------------------------
+// Blink: a crack in the world. There is nothing in it, its lips shine, and it leaves a scar.
+// ---------------------------------------------------------------------------
+
+/// How far each of the two cracks of a Blink is open.
+pub fn blink_opens(t: f32) -> (f32, f32) {
+    (1.0f32 - ease_in(part(t, 0.12f32, 0.80f32)), ease_out(part(t, 0.0f32, 0.05f32)) * (1.0f32 - ease_in(part(t, 0.06f32, 0.46f32))))
+}
+
+/// Where the crack that the caster comes out of stands.
+pub fn blink_there(c: Cast) -> [f64; 3] {
+    let d: [f32; 3] = between(c.from, c.to)
+    let at: [f64; 3] = along(c.to, unit([d[0u64], 0.0f32, d[2u64] + 0.001f32]), 2.8f32)
+    [at[0u64], c.to[1u64] - 1.62, at[2u64]]
+}
+
+priv fn build_blink(mut out: Vec<Piece>, c: Cast) {
+    let d: [f32; 3] = between(c.from, c.to)
+    let n: [f32; 3] = unit([d[0u64], 0.0f32, d[2u64] + 0.001f32])
+    let across: [f32; 3] = [-n[2u64], 0.0f32, n[0u64]]
+    let (here, there) = blink_opens(c.t)
+    crack(mut out, [c.from[0u64], c.foot[1u64], c.from[2u64]], across, c.look, here)
+    crack(mut out, blink_there(c), across, c.look, there)
+}
+
+// A crack that stands on `foot`. It turns to whoever looks, so it is one clear crack from every side.
+priv fn crack(mut out: Vec<Piece>, foot: [f64; 3], across: [f32; 3], look: [f64; 3], open: f32) {
+    if open <= 0.02f32 { return }
+    let d: [f32; 3] = between(foot, look)
+    let right: [f32; 3] = if d[0u64] * d[0u64] + d[2u64] * d[2u64] > 0.1f32 { unit([d[2u64], 0.0f32, -d[0u64]]) } else { across }
+    card(mut out, foot, right, [0.0f32, 1.0f32, 0.0f32], crack_skin(open), 1.0f32, 0xFFFFFFu32, .Shines)
+}
+// ---------------------------------------------------------------------------
+// Inkward: a dome of amber glass that comes up out of the ground, and goes back into it.
+// ---------------------------------------------------------------------------
+
+/// How far the dome of a ward is out of the ground.
+pub fn ward_up(c: Cast) -> f32 {
+    ease_out(part(c.t, 0.0f32, 0.55f32)) * (1.0f32 - ease_in(part(c.t, c.last - 0.8f32, c.last)))
+}
+
+/// The side from which it was struck last, as an angle.
+pub fn ward_side(c: Cast) -> f32 {
+    let d: [f32; 3] = if c.spots.len() > 0u64 { between(c.caster, c.spots[c.spots.len() - 1u64].at) } else { between(c.from, c.to) }
+    std.f32.atan2(d[2u64], d[0u64])
+}
+
+priv fn build_ward(mut out: Vec<Piece>, c: Cast) {
+    let up: f32 = ward_up(c)
+    if up <= 0.01f32 { return }
+    let r: f32 = ward_size(c.stage)
+    let feet: [f64; 3] = feet_of(c)
+    let mid: [f64; 3] = [feet[0u64], feet[1u64] - (r * 1.02f32 * (1.0f32 - up)).to_f64() - 0.05, feet[2u64]]
+    let front: [f32; 3] = between(c.from, c.to)
+    let ahead: f32 = std.f32.atan2(front[2u64], front[0u64])
+    // Heat of all that it has kept off, and the blow that it just kept off.
+    let warm: f32 = math.clamp01(c.kept / 40.0f32)
+    let hurt: f32 = if c.kept > 0.0f32 { 1.0f32 - part(c.front, 0.10f32, 0.75f32) } else { 0.0f32 }
+    let quiet: bool = c.dim_by > 0.5f32
+    let edge: u32 = blend(0xC97A22u32, 0xFF5A2Au32, warm * 0.6f32)
+    let made: u64 = out.len()
+    let w: f32 = PX
+    // The panes are seen from outside, and hardly from inside, where they would lie over everything.
+    let away: [f32; 3] = between(mid, c.look)
+    let glass: f32 = if dot(away, away) > r * r * 1.1f32 { 0.98f32 } else { 0.55f32 }
+    let struck: u32 = if hurt > 0.0f32 { nearest_side(ward_side(c) - ahead) } else { 99u32 }
+    for i in 0u32..DOME {
+        let turn: [f32; 4] = turn_around(ahead + TAU * i.to_f32() / DOME.to_f32())
+        for row in 0u64..3u64 {
+            let a: [f64; 3] = on_dome(mid, r, ahead, row, i)
+            joint(mut out, a, on_dome(mid, r, ahead, row, i + 1u32), w, edge, 0u32, 0.0f32)
+            if row < 2u64 { joint(mut out, a, on_dome(mid, r, ahead, row + 1u64, i), w, edge, 0u32, 0.0f32) }
+            // A knuckle where the bars meet, as on a lantern.
+            if !quiet { out.push(plain(.Block, a, turn_around(ahead + TAU * (i.to_f32() - 0.5f32) / DOME.to_f32()), [2.0f32 * PX, 2.0f32 * PX, 2.0f32 * PX], blend(edge, 0xFFD98Au32, 0.45f32))) }
+        }
+        if quiet { continue }
+        for row in 0u32..2u32 {
+            let hot: bool = i == struck && row == 0u32
+            out.push(Piece { kind: if row == 0u32 { .Low } else { .High }, at: mid, turn, size: [r, r, r], skin: if hot { STRUCK } else { PANE }, rgb: if hot { blend(0xFFB24Au32, 0xFFF0C8u32, hurt) } else { 0xFFB24Au32 }, lit: .Shines, solid: if hot { std.f32.max(glass, 0.98f32 * hurt) } else { glass } })
+        }
+    }
+    // The frame has bright and dark sides.
+    for i in made..out.len() { if out[i].kind == .Block { out[i].lit = .Cut } }
+    if !quiet { out.push(Piece { kind: .Top, at: mid, turn: turn_around(ahead), size: [r, r, r], skin: PANE, rgb: 0xFFB24Au32, lit: .Shines, solid: glass }) }
+}
+
+priv fn on_dome(mid: [f64; 3], r: f32, ahead: f32, row: u64, i: u32) -> [f64; 3] {
+    let q: [f32; 3] = dome_corner(row, i)
+    let c: f32 = std.f32.cos(ahead)
+    let s: f32 = std.f32.sin(ahead)
+    along(mid, [q[0u64] * c - q[2u64] * s, q[1u64], q[0u64] * s + q[2u64] * c], r)
+}
+
+priv fn nearest_side(a: f32) -> u32 {
+    let x: f32 = a / TAU
+    ((x - std.f32.floor(x)) * DOME.to_f32() + 0.5f32).to_u32() % DOME
+}
+
+// ---------------------------------------------------------------------------
+// Mend: a pool of warm light. Grass and flowers come up in it, and one ring of gold goes up the body.
+// ---------------------------------------------------------------------------
+
+/// How far the pool of a Mend gets.
+pub fn mend_wide(stage: u32) -> f32 { pick(stage, [2.6f32, 3.2f32, 4.2f32, 7.0f32]) }
+
+priv fn build_mend(mut out: Vec<Piece>, c: Cast) {
+    let t: f32 = c.t
+    let wide: f32 = mend_wide(c.stage)
+    // As close to each other as the grass of a meadow, thinner to the edge.
+    let rings: u64 = 2u64 * (wide + 1.0f32).to_u64() + 1u64
+    for n in 0u64..std.num.min<u64>(c.floor.len(), rings * rings) {
+        // Nothing grows where the floor is not known, or far above or below the feet.
+        let high: f32 = c.floor[n]
+        if high <= LAND_NONE || std.f32.abs(high) > 2.6f32 { continue }
+        let y: f64 = c.foot[1u64] + high.to_f64()
+        // Nor on water, whose top is a little lower than a block.
+        let up: f64 = y - std.f64.floor(y)
+        if up > 0.85 && up < 0.99 { continue }
+        let (dx, dz) = floor_cell(n)
+        let key: u32 = n.to_u32()
+        for k in 0u32..2u32 {
+            let x: f64 = std.f64.floor(c.foot[0u64]) + dx.to_f64() + (0.15f32 + 0.7f32 * chance(c.seed + k, key)).to_f64()
+            let z: f64 = std.f64.floor(c.foot[2u64]) + dz.to_f64() + (0.15f32 + 0.7f32 * chance(c.seed + k, 400u32 + key)).to_f64()
+            let off: f32 = far([(x - c.foot[0u64]).to_f32(), (z - c.foot[2u64]).to_f32()], [0.0f32, 0.0f32])
+            if off > wide || off < 0.9f32 || chance(c.seed + k, 800u32 + key) > 1.15f32 - 0.7f32 * off / wide { continue }
+            let born: f32 = 0.10f32 + 0.75f32 * off / wide + 0.12f32 * chance(c.seed, 1200u32 + key)
+            let shown: f32 = ease_out(part(t, born, born + 0.45f32)) * (1.0f32 - part(t, MEND_STAYS - 1.0f32 + 0.6f32 * (1.0f32 - off / wide), MEND_STAYS - 0.3f32 + 0.3f32 * (1.0f32 - off / wide)))
+            let kind: u32 = if chance(c.seed + k, 1600u32 + key) < 0.42f32 { 2u32 + key % 2u32 } else { key % 2u32 }
+            crossed(mut out, [x, y - 0.02, z], TAU * chance(c.seed, 2000u32 + key), plant_skin(kind), shown, 0xFFFFFFu32, .Even)
+        }
+    }
+    let rise: f32 = part(t, 0.15f32, 1.25f32)
+    let gone: f32 = part(t, 1.35f32, 1.75f32)
+    if t > 0.15f32 && gone < 1.0f32 {
+        let feet: [f64; 3] = feet_of(c)
+        let at: Plane = Plane.facing([feet[0u64], feet[1u64] + (0.06f32 + 0.88f32 * rise * rise * (3.0f32 - 2.0f32 * rise)).to_f64(), feet[2u64]], [0.0f32, 1.0f32, 0.0f32])
+        hoop(mut out, at, 0.80f32, 20u32, whole(PX * 2.0f32 * (1.0f32 - gone * 0.7f32)), heat(.Ward, 0.25f32), heat(.Ward, 1.1f32), if gone < 0.5f32 { 1.0f32 } else { 0.0f32 })
+    }
+}
+
+/// Seconds that what grew at a Mend is there.
+pub const MEND_STAYS: f32 = 7.5f32
+
+// ---------------------------------------------------------------------------
+// Undertow: the ground runs in like water into a drain, in three dark arms. The grass stays combed.
+// ---------------------------------------------------------------------------
+
+/// How far the arms of an Undertow reach.
+pub fn undertow_wide(stage: u32) -> f32 { pick(stage, [5.0f32, 6.5f32, 8.0f32, 9.0f32]) }
+
+/// How much of an Undertow is there: it opens from the middle and runs back into it.
+pub fn undertow_open(c: Cast) -> f32 {
+    ease_out(part(c.t, 0.0f32, 0.45f32)) * (1.0f32 - ease_in(part(c.t, c.last - 0.55f32, c.last)))
+}
+
+priv const ARMS: u32 = 3u32
+
+// The angle of an arm `rad` from the middle.
+priv fn arm_at(rad: f32, arm: u32, turn: f32) -> f32 {
+    TAU * arm.to_f32() / ARMS.to_f32() + 1.45f32 * std.f32.ln(rad + 0.6f32) + turn
+}
+
+priv fn build_undertow(mut out: Vec<Piece>, c: Cast) {
+    let open: f32 = undertow_open(c)
+    let wide: f32 = undertow_wide(c.stage)
+    let turn: f32 = c.t * (if c.calm { 0.5f32 } else { 1.0f32 })
+    if open > 0.02f32 {
+        // The drain: black, with one bright rim.
+        let hole: f32 = 0.95f32 * open
+        collar(mut out, c, c.foot, hole * 0.5f32, hole, 1.5f32 * PX, 24u32, VOID)
+        collar(mut out, c, c.foot, hole + 1.5f32 * PX, 2.0f32 * PX, 2.0f32 * PX, 32u32, heat(.Quiet, 0.8f32))
+        for arm in 0u32..ARMS {
+            let steps: u32 = 30u32
+            let last: [f64; 3] = c.foot
+            for i in 0u32..(steps + 1u32) {
+                let u: f32 = i.to_f32() / steps.to_f32()
+                let rad: f32 = 0.95f32 + (wide - 0.95f32) * u * std.f32.sqrt(u)
+                if rad > wide * open { break }
+                let a: f32 = arm_at(rad, arm, turn)
+                let next: [f64; 3] = [c.foot[0u64] + (rad * std.f32.cos(a)).to_f64(), c.foot[1u64], c.foot[2u64] + (rad * std.f32.sin(a)).to_f64()]
+                // An arm ends where the land falls off or rises: what is seen beyond a slope is a loose piece.
+                if std.f64.abs(floor_at(c, next[0u64], next[2u64]) - c.foot[1u64]) > 1.2 { break }
+                if i > 0u32 {
+                    // Broad at the drain and thin at its end.
+                    let w: f32 = whole(0.7f32 * (1.0f32 - u) * std.f32.min(open * 1.4f32, 1.0f32)) + PX
+                    strip(mut out, c, last, next, [
+                        Layer { wide: w, over: 0.030f32, rgb: 0x120722u32, lit: .Shines },
+                        Layer { wide: w + 2.0f32 * PX, over: 0.018f32, rgb: heat(.Quiet, 1.15f32 + 0.6f32 * u), lit: .Shines },
+                    ], false)
+                    // The ground is thrown up a little on both sides, so that the arm lies in it. It is not an even edge.
+                    let d: [f32; 3] = between(last, next)
+                    let out_of: [f32; 3] = unit([-d[2u64], 0.0f32, d[0u64]])
+                    let round: [f32; 4] = turn_around(std.f32.atan2(d[2u64], d[0u64]))
+                    for side in 0u32..2u32 {
+                        let key: u32 = c.seed * 53u32 + arm * 97u32 + i * 7u32 + side
+                        let tall: f32 = whole(PX * (1.0f32 + 2.6f32 * chance(key, 1u32)) * (1.0f32 - 0.6f32 * u) * std.f32.min(open * 1.4f32, 1.0f32))
+                        if chance(key, 2u32) < 0.25f32 || tall <= 0.0f32 { continue }
+                        let at: [f64; 3] = along(along(last, d, 0.2f32 + 0.6f32 * chance(key, 3u32)), out_of, (if side == 0u32 { 1.0f32 } else { -1.0f32 }) * (0.5f32 * w + 2.0f32 * PX))
+                        out.push(clod([at[0u64], floor_at(c, at[0u64], at[2u64]) + (0.4f32 * tall).to_f64(), at[2u64]], round, [std.f32.sqrt(dot(d, d)) * (0.5f32 + 0.5f32 * chance(key, 4u32)), tall, 2.0f32 * PX], c.soil[(key % 3u32).to_u64()], key))
+                    }
+                }
+                last = next
+            }
+        }
+    }
+    // The grass is combed inwards along the arms, and stays so for a while.
+    for i in 0u32..64u32 {
+        let off: f32 = 1.5f32 + (wide - 1.5f32) * std.f32.sqrt(chance(c.seed, i))
+        let a: f32 = TAU * chance(c.seed, 100u32 + i)
+        let x: f64 = c.foot[0u64] + (off * std.f32.cos(a)).to_f64()
+        let z: f64 = c.foot[2u64] + (off * std.f32.sin(a)).to_f64()
+        let born: f32 = 0.45f32 * off / wide
+        let shown: f32 = part(c.t, born, born + 0.25f32) * (1.0f32 - part(c.t, c.last + 1.2f32, c.last + 1.9f32))
+        // In, and a little ahead of the turn.
+        let way: f32 = a + TAU * 0.5f32 - 0.6f32
+        lying(mut out, [x, floor_at(c, x, z) + 0.10, z], [std.f32.cos(way), 0.22f32, std.f32.sin(way)], plant_skin(i % 2u32), shown)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stormcall: one bolt after another, each a solid thing with a point that is driven into a block. It gets thin and is
+// gone; the ground stays cracked and glows out.
+// ---------------------------------------------------------------------------
+
+/// Seconds that a bolt stands.
+pub const BOLT_STANDS: f32 = 0.46f32
+
+priv fn bolt_wide(stage: u32) -> f32 { pick(stage, [4.0f32, 5.0f32, 6.0f32, 10.0f32]) * PX }
+
+priv fn build_storm(mut out: Vec<Piece>, c: Cast) {
+    let s: u32 = c.stage
+    let t: f32 = c.t
+    let high: f32 = storm_high(s)
+    let top: [f64; 3] = [c.to[0u64], c.to[1u64] + high.to_f64(), c.to[2u64]]
+    let gone: f32 = part(t, c.last - 0.5f32, c.last)
+    let open: f32 = ease_out(part(t, 0.0f32, 0.22f32))
+    let wide: f32 = pick(s, [2.0f32, 3.0f32, 4.5f32, 9.0f32])
+    if gone < 1.0f32 {
+        // The seal that it comes out of: a ring and one bolt in it.
+        let line_wide: f32 = whole(pick(s, [3.0f32, 4.0f32, 5.0f32, 9.0f32]) * PX * (1.0f32 - gone))
+        let sky: Plane = Plane.facing(top, [0.0f32, -1.0f32, 0.0f32])
+        hoop(mut out, sky, wide * open, 32u32, line_wide, heat(.Storm, 0.5f32), heat(.Storm, 1.3f32), 1.0f32)
+        let k: f32 = wide * 0.62f32 * open
+        let z: [[f32; 2]; 4] = [[0.25f32, 1.0f32], [-0.38f32, -0.02f32], [0.38f32, 0.14f32], [-0.25f32, -1.0f32]]
+        for i in 0u64..3u64 {
+            if line_wide > 0.0f32 { joint(mut out, Plane.at(sky, [z[i][0u64] * k, z[i][1u64] * k]), Plane.at(sky, [z[i + 1u64][0u64] * k, z[i + 1u64][1u64] * k]), line_wide, heat(.Storm, 0.3f32), heat(.Storm, 1.3f32), 1.0f32) }
+        }
+    }
+    let n: u64 = c.spots.len()
+    for i in 0u64..std.num.min<u64>(n, 6u64) {
+        let one: Spot = c.spots[n - 1u64 - i]
+        let q: f32 = t - one.t
+        let seed: u32 = (c.seed % 4096u32) * 131u32 + (n - i).to_u32() * 977u32
+        if q < BOLT_STANDS && i < 3u64 {
+            let start: [f64; 3] = [math_lerp(top[0u64], one.at[0u64], 0.4), top[1u64], math_lerp(top[2u64], one.at[2u64], 0.4)]
+            // Only the newest is a whole bolt; what is left of the one before it is a thread. One that comes down next to who
+            // looks is thinner, for there it would fill the view.
+            let d: [f32; 3] = between(c.look, one.at)
+            let own: f32 = std.f32.max(bolt_wide(s) * (0.2f32 + 0.8f32 * part(std.f32.sqrt(dot(d, d)), 6.0f32, 20.0f32)), 2.0f32 * PX)
+            fork(mut out, start, one.at, if i == 0u64 { own * (1.0f32 - 0.85f32 * part(q, 0.12f32, BOLT_STANDS)) } else { PX }, seed, 1.6f32 + 0.05f32 * high)
+        }
+        // Six of them are drawn. Where more come, each is closed before it is the seventh.
+        scar(mut out, c, one.at, q, 0.8f32 + 0.35f32 * s.to_f32(), if s >= 3u32 { 0.9f32 } else { 2.4f32 }, seed)
+        if i < 2u64 { chips(mut out, c, [one.at[0u64], one.at[1u64] + 0.1, one.at[2u64]], [0.0f32, 1.0f32, 0.0f32], 6u32, 5.0f32, q, 1.4f32, 3.0f32, c.soil, seed) }
+    }
+}
+
+// A bolt from `a` down to a point at `b`, with two branches that get thin and end in the air.
+priv fn fork(mut out: Vec<Piece>, a: [f64; 3], b: [f64; 3], wide: f32, seed: u32, wild: f32) {
+    let w: f32 = whole(wide)
+    if w <= 0.0f32 { return }
+    let d: [f32; 3] = between(a, b)
+    let parts: u32 = 12u32
+    let last: [f64; 3] = a
+    let core: u32 = heat(.Storm, 0.08f32)
+    let rim: u32 = heat(.Storm, 1.0f32)
+    for i in 1u32..(parts + 1u32) {
+        let u: f32 = i.to_f32() / parts.to_f32()
+        let loose: f32 = if i == parts { 0.0f32 } else { wild * (1.0f32 - 0.5f32 * u) }
+        // From side to side, so that it is a bolt and not a string.
+        let side: f32 = if i % 2u32 == 0u32 { 1.0f32 } else { -1.0f32 }
+        let turn: f32 = TAU * chance(seed, 7u32) + 0.9f32 * (chance(seed, 10u32 + i) - 0.5f32)
+        // Long and short bends take turns; all of the same length are a saw.
+        let off: f32 = side * loose * (if i % 3u32 == 0u32 { 0.15f32 } else { 0.30f32 + 0.5f32 * chance(seed, 20u32 + i) })
+        let next: [f64; 3] = [a[0u64] + (d[0u64] * u + off * std.f32.cos(turn)).to_f64(), a[1u64] + (d[1u64] * u).to_f64(), a[2u64] + (d[2u64] * u + off * std.f32.sin(turn)).to_f64()]
+        // Thick for most of the way, and a point where it is driven in.
+        let own: f32 = std.f32.max(whole(w * (1.0f32 - 0.5f32 * u)), PX)
+        if i == parts {
+            let neck: [f64; 3] = along(last, between(last, next), 0.55f32)
+            joint(mut out, last, neck, own, core, rim, 1.0f32)
+            joint(mut out, neck, next, PX, core, rim, 1.0f32)
+        } else {
+            joint(mut out, last, next, own, core, rim, 1.0f32)
+        }
+        if (i == 3u32 || i == 6u32) && w > PX {
+            let far_out: f32 = -side * wild * (0.9f32 + 0.6f32 * chance(seed, 40u32 + i))
+            let knee: [f64; 3] = [next[0u64] + (far_out * std.f32.cos(turn)).to_f64(), next[1u64] - (0.9f32 * wild).to_f64(), next[2u64] + (far_out * std.f32.sin(turn)).to_f64()]
+            let end: [f64; 3] = [knee[0u64] + (0.35f32 * far_out * std.f32.cos(turn + 0.9f32)).to_f64(), knee[1u64] - (1.1f32 * wild).to_f64(), knee[2u64] + (0.35f32 * far_out * std.f32.sin(turn + 0.9f32)).to_f64()]
+            joint(mut out, next, knee, std.f32.max(whole(w * 0.25f32), PX), core, rim, 0.5f32)
+            joint(mut out, knee, end, PX, rim, 0u32, 0.0f32)
+        }
+        last = next
+    }
+}
+// Cracks around a place that was struck. They glow, cool from their ends inwards, and are closed at the end.
+priv fn scar(mut out: Vec<Piece>, c: Cast, at: [f64; 3], q: f32, long: f32, last: f32, seed: u32) {
+    if q <= 0.0f32 || q >= last { return }
+    let left: f32 = part(q, 0.0f32, 0.06f32) * (1.0f32 - ease_in(part(q, last * 0.45f32, last)))
+    let rgb: u32 = blend(heat(.Storm, 0.15f32 + 2.2f32 * part(q, 0.05f32, last * 0.45f32)), 0x15131Cu32, part(q, last * 0.15f32, last * 0.45f32))
+    for i in 0u32..5u32 {
+        let a: f32 = TAU * (i.to_f32() + 0.55f32 * chance(seed, 60u32 + i)) / 5.0f32
+        let l: f32 = long * (0.55f32 + 0.6f32 * chance(seed, 70u32 + i)) * left
+        let end: [f64; 3] = [at[0u64] + (l * std.f32.cos(a)).to_f64(), at[1u64], at[2u64] + (l * std.f32.sin(a)).to_f64()]
+        seam(mut out, c, at, end, if i < 2u32 { 2.0f32 * PX } else { PX }, seed + i, rgb)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static: the caster is charged. Now and then a small bolt goes from them into the floor and leaves a glowing crack, and a
+// larger one goes to whoever comes near and wraps around them once.
+// ---------------------------------------------------------------------------
+priv fn build_static(mut out: Vec<Piece>, c: Cast) {
+    let t: f32 = c.t
+    let gone: f32 = part(t, c.last - 0.4f32, c.last)
+    let feet: [f64; 3] = feet_of(c)
+    for i in 0u32..(if c.calm { 0u32 } else { 2u32 }) {
+        // Two take turns; for who wants fewer flashes there are none.
+        let run: f32 = t / 0.9f32 + 0.5f32 * i.to_f32()
+        let q: f32 = (run - std.f32.floor(run)) * 0.9f32
+        if gone > 0.0f32 || q > t { continue }
+        let key: u32 = (c.seed % 4096u32) * 71u32 + run.to_u32() * 13u32 + i * 131u32
+        let a: f32 = TAU * chance(key, 1u32)
+        let off: f32 = 1.5f32 + 0.8f32 * chance(key, 2u32)
+        let x: f64 = feet[0u64] + (off * std.f32.cos(a)).to_f64()
+        let z: f64 = feet[2u64] + (off * std.f32.sin(a)).to_f64()
+        let end: [f64; 3] = [x, floor_at(c, x, z), z]
+        scar(mut out, c, end, q, 0.45f32, 0.85f32, key)
+        if q > 0.26f32 { continue }
+        // It leaves at the knee: higher up it would be a plank right before the eye of the caster.
+        let hip: [f64; 3] = [feet[0u64] + (0.35f32 * std.f32.cos(a)).to_f64(), feet[1u64] + 0.45, feet[2u64] + (0.35f32 * std.f32.sin(a)).to_f64()]
+        let knee: [f64; 3] = [feet[0u64] + (0.7f32 * off * std.f32.cos(a + 0.25f32)).to_f64(), feet[1u64] + 0.6, feet[2u64] + (0.7f32 * off * std.f32.sin(a + 0.25f32)).to_f64()]
+        let low: [f64; 3] = along(knee, between(knee, end), 0.5f32)
+        let bow: [f64; 3] = [low[0u64] - (0.16f32 * std.f32.sin(a)).to_f64(), low[1u64], low[2u64] + (0.16f32 * std.f32.cos(a)).to_f64()]
+        stairs(mut out, hip, knee, PX, heat(.Storm, 0.08f32), heat(.Storm, 1.0f32), 0.5f32)
+        stairs(mut out, knee, bow, PX, heat(.Storm, 0.08f32), heat(.Storm, 1.0f32), 0.5f32)
+        stairs(mut out, bow, end, PX, heat(.Storm, 0.08f32), heat(.Storm, 1.0f32), 0.5f32)
+    }
+    let chest: [f64; 3] = [c.caster[0u64], c.caster[1u64] - 0.55, c.caster[2u64]]
+    let n: u64 = c.spots.len()
+    let eyes: [f32; 3] = between(c.look, c.caster)
+    let own: bool = dot(eyes, eyes) < 0.25f32
+    // For who wants fewer flashes there is one thin bolt, not so bright, that stands still for as long as it lasts.
+    let core: u32 = heat(.Storm, if c.calm { 0.8f32 } else { 0.12f32 })
+    let rim: u32 = heat(.Storm, if c.calm { 1.3f32 } else { 1.0f32 })
+    let stands: f32 = if c.calm { 1.0f32 } else { BOLT_STANDS }
+    for i in 0u64..std.num.min<u64>(n, if c.calm { 1u64 } else { 2u64 }) {
+        let one: Spot = c.spots[n - 1u64 - i]
+        let q: f32 = t - one.t
+        if q >= stands { continue }
+        let seed: u32 = c.seed % 4096u32 + (if c.calm { 0u32 } else { (n - i).to_u32() * 91u32 })
+        // Never thicker than an arm.
+        let full: f32 = if own { 1.0f32 } else if c.calm { 2.0f32 } else { 2.4f32 + 0.4f32 * c.stage.to_f32() }
+        let w: f32 = whole(PX * full * (1.0f32 - 0.7f32 * part(q, if c.calm { 0.75f32 } else { 0.10f32 }, stands)))
+        if w <= 0.0f32 { continue }
+        let d: [f32; 3] = between(chest, one.at)
+        let len: f32 = std.f32.max(std.f32.sqrt(dot(d, d)), 0.1f32)
+        let way: [f32; 3] = unit(d)
+        let side: [f32; 3] = unit([-way[2u64], 0.0f32, way[0u64] + 0.0001f32])
+        // Whoever casts it sees it start beyond their hands, or it would be a plank across the view.
+        let first: f32 = if own { std.f32.min(2.0f32, 0.55f32 * len) } else { std.f32.min(0.9f32, 0.4f32 * len) }
+        // It leaves from the side of the hand, so that its length can be seen, and ends in the middle of its target.
+        let aside: f32 = if own { 0.95f32 } else { 0.0f32 }
+        let wild: f32 = if own { 0.45f32 } else { 1.0f32 }
+        let last: [f64; 3] = along(along(chest, way, first), side, aside)
+        for k in 1u32..6u32 {
+            let u: f32 = k.to_f32() / 5.0f32
+            let off: f32 = if k == 5u32 { 0.0f32 } else { (if k % 2u32 == 0u32 { 1.0f32 } else { -1.0f32 }) * wild * (0.12f32 + 0.22f32 * chance(seed, k)) }
+            let next: [f64; 3] = along(along(along(chest, way, first + (len - first - 0.42f32) * u), side, off + aside * (1.0f32 - u)), [0.0f32, 1.0f32, 0.0f32], off * 0.8f32)
+            stairs(mut out, last, next, w, core, rim, if own { 0.5f32 } else { 1.0f32 })
+            last = next
+        }
+        let belt: Plane = Plane.facing(one.at, [0.25f32, 1.0f32, 0.15f32])
+        hoop(mut out, belt, 0.46f32, 8u32, PX, core, rim, if own { 0.0f32 } else { 0.5f32 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cindercrest and Hearth: the ground splits from the caster outwards. The cracks are full of molten rock, wide near the
+// caster, with burnt earth beside them and low flames only on them. They cool from yellow to dark red and close.
+// ---------------------------------------------------------------------------
+
+priv fn build_cinder(mut out: Vec<Piece>, c: Cast, day: f32) {
+    let pace: f32 = 1.0f32 / fire_speed(c.stage)
+    let reach: f32 = fire_reach(c.stage, c.folded)
+    let full: f32 = pick(c.stage, [4.0f32, 5.0f32, 7.0f32, 11.0f32]) * PX
+    let beat: u32 = (step_time(c.t, 12.0f32) * 12.0f32 + 0.5f32).to_u32()
+    let rows: u64 = fire_cracks(c.stage, c.folded).to_u64()
+    let long: u64 = c.ground.len() / rows
+    // By day the hottest part is orange: against bright grass a pale one is a painted line.
+    let pale: f32 = 0.05f32 + 0.6f32 * day
+    // How far each of them goes without a gap; behind one there are only loose pieces.
+    let whole_to: [u64; 8] = [0u64; 8]
+    for row in 0u64..rows {
+        let stepped: bool = false
+        while whole_to[row] < long {
+            let k: u64 = whole_to[row]
+            let (foot, dist) = c.ground[row * long + k]
+            if dist < 0.0f32 { break }
+            if k > 0u64 {
+                let (before, _) = c.ground[row * long + k - 1u64]
+                let step: f64 = std.f64.abs(foot[1u64] - before[1u64])
+                // It goes over one ledge, but not down a stair of them: each step would be a piece of its own.
+                if step >= 2.2 || (step > 0.6 && stepped) { break }
+                stepped = step > 0.6
+            }
+            whole_to[row] = k + 1u64
+        }
+    }
+    for i in 0u64..rows * long {
+        let (foot, dist) = c.ground[i]
+        let t: f32 = c.t - dist * pace
+        if dist < 0.0f32 || t <= 0.0f32 { continue }
+        let row: u64 = i / long
+        let k: u64 = i % long
+        // One crack leaves the feet. The others fork off from their neighbor on the side of the middle, further and further
+        // out. Those of a Hearth all go outwards.
+        let mid: u64 = rows / 2u64
+        let aside: u64 = if c.folded { 0u64 } else if row > mid { row - mid } else { mid - row }
+        let forks: u64 = (long * aside * 22u64 + 50u64) / 100u64
+        if k < forks || k >= whole_to[row] { continue }
+        // One that forked off from a crack that never got there has nothing to start from.
+        if aside > 0u64 && forks > whole_to[if row > mid { row - 1u64 } else { row + 1u64 }] { continue }
+        let id: u32 = i.to_u32()
+        let from: [f64; 3] = c.foot
+        if k > 0u64 {
+            let (before, less) = if k > forks || aside == 0u64 { c.ground[i - 1u64] } else { c.ground[(if row > mid { row - 1u64 } else { row + 1u64 }) * long + k - 1u64] }
+            if less < 0.0f32 { continue }
+            from = before
+        }
+        let d: [f32; 3] = between(from, foot)
+        let cold: f32 = part(t, 0.10f32, CRACKS_STAY)
+        let shut: f32 = 1.0f32 - ease_in(part(cold, 0.55f32, 1.0f32))
+        // None jumps over a cliff.
+        if std.f32.abs(d[1u64]) < 2.2f32 && dot(d, d) < 30.0f32 {
+            let thin: f32 = (1.0f32 - 0.85f32 * dist / reach) * (1.0f32 - 0.18f32 * aside.to_f32())
+            let wide: f32 = std.f32.max(whole(full * thin * shut), if shut > 0.0f32 { PX } else { 0.0f32 })
+            // With one bend, so that no part of it is a long straight bar.
+            let grown: f32 = part(t, 0.0f32, 0.10f32)
+            let side: [f32; 3] = unit([-d[2u64], 0.0f32, d[0u64] + 0.0001f32])
+            let bent: [f64; 3] = along(along(from, d, 0.5f32), side, 0.34f32 * (chance(c.seed, 900u32 + id) - 0.5f32) * std.f32.min(std.f32.sqrt(dot(d, d)), 1.0f32))
+            let burnt: f32 = std.f32.floor(4.0f32 * shut + 0.5f32) * PX
+            // Each half is as high as its own end, so that a step in the ground lies between them.
+            let edge: [f64; 3] = [bent[0u64], std.f64.min(from[1u64], foot[1u64]), bent[2u64]]
+            for (one, two, there) in [(from, edge, part(grown, 0.0f32, 0.5f32)), (edge, foot, part(grown, 0.5f32, 1.0f32))] {
+                if there <= 0.0f32 { continue }
+                let end: [f64; 3] = along(one, between(one, two), there)
+                // Singed grass, burnt earth, the melt, and brighter where it is deep: each one step narrower and higher.
+                strip(mut out, c, one, end, [
+                    Layer { wide: wide + 2.6f32 * burnt, over: 0.010f32, rgb: 0x4B4A22u32, lit: .Even },
+                    Layer { wide: wide + 1.2f32 * burnt, over: 0.020f32, rgb: 0x1C1512u32, lit: .Even },
+                    Layer { wide, over: 0.030f32, rgb: heat(.Cinder, 0.95f32 + 1.7f32 * cold), lit: .Shines },
+                    Layer { wide: wide - 2.0f32 * PX, over: 0.040f32, rgb: heat(.Cinder, pale + (1.95f32 - pale) * cold), lit: .Shines },
+                ], true)
+            }
+        }
+        let own: f32 = fire_lives(c, id)
+        if t >= own || id % 2u32 == 0u32 { continue }
+        // Up at once as the front goes by, then low, then back into the crack.
+        let shown: f32 = ease_out(t / 0.09f32) * (0.45f32 + 0.35f32 * std.f32.exp(-t * 4.0f32) + 0.15f32 * chance(c.seed, 340u32 + id)) * (1.0f32 - part(t / own, 0.6f32, 1.0f32))
+        crossed(mut out, [foot[0u64], foot[1u64] - 0.03, foot[2u64]], TAU * chance(c.seed, 300u32 + id), fire_skin(beat + id * 3u32, false), shown, 0xFFFFFFu32, .Shines)
+    }
+}
+
+/// Seconds that the cracks of a fire glow.
+pub const CRACKS_STAY: f32 = 4.2f32
+
+/// How long the flame `id` stands.
+pub fn fire_lives(c: Cast, id: u32) -> f32 {
+    (1.3f32 + 0.9f32 * chance(c.seed, 40u32 + id)) * pick(c.stage, [0.9f32, 1.0f32, 1.2f32, 1.6f32])
+}
+
+// ---------------------------------------------------------------------------
+// Quietfall: a ball of nothing. Pieces of the ground lean to it, go in, and come back out when it closes.
+// ---------------------------------------------------------------------------
+
+priv fn build_quiet(mut out: Vec<Piece>, c: Cast) {
+    let t: f32 = c.t
+    let s: u32 = c.stage
+    let home: [f64; 3] = quiet_home(c)
+    let big: f32 = pick(s, [1.0f32, 1.35f32, 2.1f32, 5.6f32])
+    if t < QUIET_END {
+        for i in 0u32..(5u32 + 2u32 * s) {
+            // Each piece makes the way once or twice, faster the nearer it is.
+            let own: f32 = 1.5f32 + 0.8f32 * chance(c.seed, i)
+            let u: f32 = part(t, 0.7f32 + 1.0f32 * chance(c.seed, 50u32 + i), 0.7f32 + 1.0f32 * chance(c.seed, 50u32 + i) + own)
+            if u <= 0.0f32 || u >= 1.0f32 { continue }
+            let rad: f32 = (1.3f32 + 1.3f32 * chance(c.seed, 90u32 + i)) * big * (1.0f32 - u * u)
+            let a: f32 = TAU * chance(c.seed, 130u32 + i) - 2.4f32 * u * u
+            let x: f64 = home[0u64] + (rad * std.f32.cos(a)).to_f64()
+            let z: f64 = home[2u64] + (rad * std.f32.sin(a)).to_f64()
+            let y: f64 = math_lerp(floor_at(c, x, z), home[1u64], (u * std.f32.sqrt(u)).to_f64())
+            let w: f32 = whole(PX * (2.0f32 + 3.0f32 * chance(c.seed, 170u32 + i)) * std.f32.sqrt(big) * std.f32.min(u * 6.0f32, 1.0f32) * (1.0f32 - part(u, 0.8f32, 1.0f32)))
+            if w <= 0.0f32 { continue }
+            out.push(clod([x, y, z], tumble([std.f32.cos(a), 0.0f32, std.f32.sin(a)], 5.0f32 * u), [w, w, w], c.soil[(i % 3u32).to_u64()], c.seed + i))
+        }
+        return
+    }
+    let b: f32 = t - QUIET_END - 0.07f32
+    chips(mut out, c, home, [0.0f32, 0.5f32, 0.0f32], 12u32 + 4u32 * s, 4.0f32 + 1.2f32 * big, b, 2.2f32, 2.0f32 + big, c.soil, c.seed + 9u32)
+}
+
+// ---------------------------------------------------------------------------
+// Dawnfall: a sun falls through its seal. A pillar of light stands where it struck, the ground comes up around it as one
+// crown, and one roll of dust runs out over the land.
+// ---------------------------------------------------------------------------
+
+/// How long after the impact the pillar stands, and how much of it is there.
+pub fn dawn_pillar(c: Cast) -> f32 {
+    let slow: f32 = pick(c.stage, [1.0f32, 0.85f32, 0.65f32, 0.42f32])
+    let q: f32 = (c.t - DAWN_LANDS) * slow
+    if q <= 0.0f32 { 0.0f32 } else { 1.0f32 - ease_in(part(q, 0.5f32, 2.0f32)) }
+}
+
+/// Heaps in the wave of a Dawnfall.
+pub const WAVE: u32 = 112u32
+
+/// The heap `i` of the wave.
+pub fn wave_heap(seed: u32, i: u32) -> Heap {
+    heap_new(TAU * (i.to_f32() + 0.5f32 * chance(seed, 600u32 + i)) / WAVE.to_f32(), seed * 97u32 + i, chance(seed, 900u32 + i), chance(seed, 940u32 + i))
+}
+
+/// Makes some heaps of the wave in each picture while the sun still hangs, so that the picture of the blow has less to do.
+pub fn wave_grow(mut c: Cast) {
+    if c.spell != .Dawn || c.folded { return }
+    for _ in 0u32..8u32 {
+        if c.wave.len() >= WAVE.to_u64() { return }
+        c.wave.push(wave_heap(c.seed, c.wave.len().to_u32()))
+    }
+}
+
+priv fn build_dawn(mut out: Vec<Piece>, c: Cast) {
+    let s: u32 = c.stage
+    let t: f32 = c.t
+    let size: f32 = dawn_size(s)
+    let sun: f32 = pick(s, [1.6f32, 2.6f32, 4.4f32, 8.0f32])
+    let top: [f64; 3] = [c.to[0u64], c.to[1u64] + dawn_high(s).to_f64(), c.to[2u64]]
+    let gone: f32 = part(t, DAWN_LANDS - 0.1f32, DAWN_LANDS + 0.7f32)
+    if gone < 1.0f32 {
+        // Its seal in the sky: the ring and the star, in the strokes of the seal that was drawn.
+        let open: f32 = ease_out(t / 0.7f32)
+        let line_wide: f32 = whole(sun * 0.10f32 * (1.0f32 - gone))
+        let sky: Plane = Plane.facing(top, [0.0f32, -1.0f32, 0.0f32])
+        hoop(mut out, sky, sun * 2.9f32 * open, 40u32, line_wide, heat(.Dawn, 0.5f32), heat(.Dawn, 1.4f32), 2.0f32)
+        sign_of(mut out, sky, .Dawn, sun * 1.8f32 * open, line_wide, heat(.Dawn, 0.3f32), heat(.Dawn, 1.4f32), 2.0f32)
+    }
+    if t < DAWN_LANDS {
+        // Where it will strike: one ring that closes on the middle.
+        let near: f32 = part(t, 0.4f32, DAWN_LANDS)
+        if t > 0.3f32 { collar(mut out, c, c.to, size * (1.0f32 - 0.86f32 * near * near), 2.0f32 * PX + 0.012f32 * size, 2.0f32 * PX, 64u32, heat(.Dawn, 0.8f32)) }
+        return
+    }
+    let b: f32 = t - DAWN_LANDS
+    let slow: f32 = pick(s, [1.0f32, 0.85f32, 0.65f32, 0.42f32])
+    let q: f32 = b * slow
+    // With fewer flashes it grows as slowly as the day that comes with it.
+    let rise: f32 = if c.calm { part(b, 0.0f32, 2.0f32) } else { 1.0f32 }
+    let there: f32 = dawn_pillar(c) * rise
+    // Two bands of light, one in the other: hot in the middle, gold and less and less to its sides. Its foot spreads over
+    // the ground, and high up it ends in the sky.
+    if there > 0.0f32 && b > 0.05f32 {
+        for i in 0u32..2u32 {
+            let wide: f32 = size * [0.62f32, 0.24f32][i.to_u64()] * there
+            let tone: u32 = heat(.Dawn, [0.8f32, 0.05f32][i.to_u64()])
+            // It goes down with the ground, so that it always ends in it.
+            let low: f64 = c.to[1u64] - (size * (0.35f32 + 0.6f32 * part(b, 0.05f32, 0.45f32))).to_f64()
+            let neck: f64 = low + (0.8f32 * size).to_f64()
+            // The hot one is a little nearer to the eye, so that it is always in front.
+            let d: [f32; 3] = between(c.to, c.look)
+            let near: [f64; 3] = along(c.to, unit([d[0u64], 0.0f32, d[2u64] + 0.001f32]), 0.1f32 * i.to_f32())
+            let at_low: [f64; 3] = [near[0u64], low, near[2u64]]
+            let at_neck: [f64; 3] = [near[0u64], neck, near[2u64]]
+            let at_high: [f64; 3] = [near[0u64], neck + 60.0, near[2u64]]
+            ribbon(mut out, at_low, at_neck, 3.0f32 * wide, c.look, BEAM_FOOT, tone, 0.9f32)
+            ribbon(mut out, at_neck, at_high, wide, c.look, BEAM, tone, 0.9f32)
+            ribbon(mut out, at_high, [near[0u64], neck + 170.0, near[2u64]], wide, c.look, BEAM_END, tone, 0.9f32)
+        }
+    }
+    // The crown: large pieces close to the pillar, smaller ones outside. They go up slowly and fall back.
+    for i in 0u32..22u32 {
+        let large: bool = i < 8u32
+        let own: f32 = (if large { 1.5f32 } else { 1.15f32 }) + 0.25f32 * chance(c.seed, 820u32 + i)
+        let u: f32 = q / own
+        if u <= 0.0f32 || u >= 1.0f32 { continue }
+        let a: f32 = TAU * (i.to_f32() + 0.45f32 * chance(c.seed, 800u32 + i)) / (if large { 8.0f32 } else { 14.0f32 })
+        let off: f32 = size * (if large { 0.30f32 + 0.45f32 * u } else { 0.55f32 + 0.85f32 * u })
+        let tall: f32 = size * (if large { 0.75f32 + 0.25f32 * chance(c.seed, 860u32 + i) } else { 0.35f32 + 0.25f32 * chance(c.seed, 860u32 + i) })
+        let up: f32 = tall * 4.0f32 * u * (1.0f32 - u) - size * 0.55f32 * u
+        let w: f32 = whole(size * (if large { 0.13f32 } else { 0.055f32 }) * (0.8f32 + 0.4f32 * chance(c.seed, 880u32 + i)))
+        out.push(clod([c.to[0u64] + (off * std.f32.cos(a)).to_f64(), c.to[1u64] + up.to_f64(), c.to[2u64] + (off * std.f32.sin(a)).to_f64()], tumble([std.f32.cos(a), 0.0f32, std.f32.sin(a)], 1.6f32 * u + chance(c.seed, 890u32 + i)), [w, w * (0.7f32 + 0.5f32 * chance(c.seed, 895u32 + i)), w], c.soil[(i % 3u32).to_u64()], c.seed + i))
+    }
+    // The edge of the ground that breaks is lifted: one wave that runs out as fast as the crater grows, and goes down as a
+    // whole just outside of it. It is made of heaps, each deep in the next.
+    let full: f32 = size / (20.0f32 * dawn_pace(s))
+    let after: f32 = part(b, full, full + 0.7f32)
+    if b > 0.03f32 && after < 1.0f32 {
+        let rad: f32 = size * (0.12f32 + 0.88f32 * part(b, 0.0f32, full) + 0.22f32 * ease_out(after))
+        let big: f32 = 1.35f32 * std.f32.max(TAU * rad / WAVE.to_f32(), 0.35f32 + 0.012f32 * size) * rise
+        let sunk: f32 = 1.6f32 * big * after * after
+        for i in 0u32..WAVE {
+            let h: Heap = if i.to_u64() < c.wave.len() { c.wave[i.to_u64()] } else { wave_heap(c.seed, i) }
+            let r: f32 = rad + big * 0.6f32 * (h.off - 0.5f32)
+            let at: [f64; 3] = [c.to[0u64] + (r * h.way[0u64]).to_f64(), c.to[1u64] + (land_at(c, h.a, r, size) - sunk).to_f64(), c.to[2u64] + (r * h.way[1u64]).to_f64()]
+            heap(mut out, at, h, big * clear_of(c.look, at, big) * (0.75f32 + 0.6f32 * h.size), c.soil)
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Noon: a small sun that hangs there. Eight rays, long and short, stand around it.
+// ---------------------------------------------------------------------------
+
+/// Where the sun of a Noon hangs, and how far it is up.
+pub fn noon_at(c: Cast) -> ([f64; 3], f32) {
+    let up: f32 = ease_out(c.t / 0.8f32)
+    let s: f32 = c.stage.to_f32()
+    let look: [f32; 3] = unit(between(c.from, c.to))
+    let ahead: [f64; 3] = along(c.caster, unit([look[0u64], 0.0f32, look[2u64]]), 1.0f32 + (4.0f32 + 3.0f32 * s) * up)
+    ([ahead[0u64], ahead[1u64] + (0.4f32 + (1.6f32 + 1.5f32 * s) * up).to_f64(), ahead[2u64]], up)
+}
+
+priv fn build_noon(mut out: Vec<Piece>, c: Cast) {
+    let (at, up) = noon_at(c)
+    let s: f32 = c.stage.to_f32()
+    let there: f32 = up * (1.0f32 - ease_in(part(c.t, c.last - 0.9f32, c.last)))
+    if there <= 0.03f32 { return }
+    let face: Plane = Plane.facing(at, unit(between(at, c.caster)))
+    let w: f32 = whole(PX * (1.0f32 + s) * there)
+    if w <= 0.0f32 { return }
+    let r: f32 = (0.34f32 + 0.17f32 * s) * there
+    for i in 0u32..8u32 {
+        let a: f32 = TAU * i.to_f32() / 8.0f32
+        let long: f32 = r * (if i % 2u32 == 0u32 { 1.15f32 } else { 0.6f32 })
+        joint(mut out, Plane.at(face, polar(r * 1.55f32, a)), Plane.at(face, polar(r * 1.55f32 + long, a)), w, heat(.Dawn, 0.4f32), heat(.Dawn, 1.3f32), 1.0f32)
+    }
+}

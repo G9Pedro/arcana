@@ -1,0 +1,243 @@
+namespace arcana
+
+test "yes and no are heard in any case, and nothing else is" {
+    for word in ["true", "TRUE", "True", "1", "yes", "Yes", "on", "ON", " on "] { assert yes_or_no(word) == .Some(true) }
+    for word in ["false", "False", "0", "no", "OFF"] { assert yes_or_no(word) == .Some(false) }
+    for word in ["", " ", "ture", "10", "yess"] { assert yes_or_no(word) is .None }
+}
+
+// The settings of a computer.
+priv fn setting(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str) -> str {
+    provide { marrow.SimHost(sim) } { marrow.Save.cfg_get(key, "") }
+}
+
+priv fn set_to(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, val: str) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.config.insert(key.clone(), val.clone()) })
+}
+
+// Whether flashes are reduced for the one who plays.
+priv fn is_calm(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    let .Some(r) = provide { marrow.SimHost(sim) } { roots(false) } else { return false }
+    let h: u64 = r.live
+    match std.hot.try_box_claim<Live>(h) {
+        .Claimed { value } => {
+            let s: Live = move value
+            let on: bool = s.calm
+            let _: Option<Live> = std.hot.try_box_put<Live>(h, move s)
+            on
+        }
+        _ => false,
+    }
+}
+
+// Presses `key` for two pictures.
+priv fn press(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: u32) -> u32 {
+    marrow.sim_set_key(sim, key, true)
+    let lights: u32 = watch(sim, 2u32)
+    marrow.sim_set_key(sim, key, false)
+    lights
+}
+
+// How many lines the mod writes on the screen.
+priv fn lines_on(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.glyphs.clear() })
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.glyphs.len() })
+}
+
+priv fn new_computer() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
+    set_to(sim, "notice_seen", "")
+    sim
+}
+
+test "the first start writes the setting down, and never over one that is there" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let _: u32 = watch(sim, 1u32)
+    assert setting(sim, "reduce_flashes") == "false" && setting(sim, "about").len() > 0u64 && !is_calm(sim)
+    close(sim)
+    marrow.sim_close(move sim)
+    for (word, calm) in [("ON", true), ("1", true), ("Yes", true), ("ture", true), ("no", false), ("FALSE", false)] {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+        set_to(sim, "reduce_flashes", word)
+        let _: u32 = watch(sim, 1u32)
+        assert setting(sim, "reduce_flashes") == word && setting(sim, "about") == "" && is_calm(sim) == calm
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+}
+
+test "the notice comes before the first light, stays until it was read, and never comes again" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let _: u32 = watch(sim, 2u32)
+    assert lines_on(sim) == 0u64
+    assert press(sim, marrow.KEY_R) == 0u32
+    assert watch(sim, 20u32) == 0u32 && lines_on(sim) == 4u64
+    // Too early to have read it.
+    assert press(sim, marrow.KEY_R) == 0u32 && setting(sim, "notice_seen") == ""
+    assert watch(sim, 70u32) == 0u32 && lines_on(sim) == 5u64
+    assert press(sim, marrow.KEY_R) > 0u32
+    assert setting(sim, "notice_seen") == "true" && setting(sim, "reduce_flashes") == "false" && !is_calm(sim) && lines_on(sim) == 0u64
+    let _: u32 = watch(sim, 60u32)
+    // Another world.
+    provide { marrow.SimHost(sim) } { on_world_load() }
+    let _: u32 = watch(sim, 2u32)
+    assert press(sim, marrow.KEY_R) > 0u32
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "in the chat or a menu the keys of the notice are only letters, and the notice waits" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let _: u32 = watch(sim, 2u32)
+    let _: u32 = press(sim, marrow.KEY_R)
+    let _: u32 = watch(sim, 100u32)
+    marrow.sim_set_gui_screen(sim, true, 1u32)
+    // Someone writes in the chat for a long time.
+    for _ in 0u32..4u32 {
+        assert press(sim, NOTICE_KEY) == 0u32 && press(sim, marrow.KEY_R) == 0u32 && watch(sim, 200u32) == 0u32
+    }
+    assert setting(sim, "notice_seen") == "" && setting(sim, "reduce_flashes") == "false" && !is_calm(sim)
+    marrow.sim_set_gui_screen(sim, false, 0u32)
+    let _: u32 = watch(sim, 2u32)
+    assert lines_on(sim) == 5u64 && press(sim, marrow.KEY_R) > 0u32 && !is_calm(sim)
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "K in the notice turns reduced flashes on and writes it down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let _: u32 = watch(sim, 2u32)
+    // Without the notice the key does nothing.
+    let _: u32 = press(sim, NOTICE_KEY)
+    assert !is_calm(sim) && setting(sim, "notice_seen") == ""
+    assert press(sim, marrow.KEY_R) == 0u32
+    let _: u32 = press(sim, NOTICE_KEY)
+    assert is_calm(sim) && setting(sim, "reduce_flashes") == "true" && setting(sim, "notice_seen") == "true"
+    assert press(sim, marrow.KEY_R) > 0u32
+    provide { marrow.SimHost(sim) } { on_world_load() }
+    let _: u32 = watch(sim, 1u32)
+    assert is_calm(sim)
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "with the HUD hidden magic is calm until the notice can be read" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    set_to(sim, "hud.hidden", "1")
+    let _: u32 = watch(sim, 2u32)
+    assert press(sim, marrow.KEY_R) > 0u32
+    assert is_calm(sim) && setting(sim, "notice_seen") == "" && setting(sim, "reduce_flashes") == "false"
+    let _: u32 = watch(sim, 60u32)
+    set_to(sim, "hud.hidden", "0")
+    assert press(sim, marrow.KEY_R) == 0u32 && lines_on(sim) == 4u64
+    assert watch(sim, 90u32) == 0u32
+    assert press(sim, marrow.KEY_R) > 0u32 && !is_calm(sim) && setting(sim, "notice_seen") == "true"
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "neither key answers a notice that is hidden, however long it was there" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let _: u32 = watch(sim, 2u32)
+    assert press(sim, marrow.KEY_R) == 0u32
+    // Read for long enough, and then the HUD goes.
+    assert watch(sim, 100u32) == 0u32 && lines_on(sim) == 5u64
+    set_to(sim, "hud.hidden", "1")
+    assert press(sim, NOTICE_KEY) == 0u32
+    assert setting(sim, "notice_seen") == "" && setting(sim, "reduce_flashes") == "false" && !is_calm(sim)
+    // The key for runes draws, calm, and is no answer.
+    assert press(sim, marrow.KEY_R) > 0u32
+    assert is_calm(sim) && setting(sim, "notice_seen") == "" && setting(sim, "reduce_flashes") == "false"
+    let _: u32 = watch(sim, 60u32)
+    set_to(sim, "hud.hidden", "0")
+    assert press(sim, marrow.KEY_R) == 0u32 && lines_on(sim) == 4u64
+    let _: u32 = press(sim, NOTICE_KEY)
+    assert is_calm(sim) && setting(sim, "notice_seen") == "true" && setting(sim, "reduce_flashes") == "true"
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "the time to read stands still while the HUD is hidden" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let _: u32 = watch(sim, 2u32)
+    let _: u32 = press(sim, marrow.KEY_R)
+    let _: u32 = watch(sim, 10u32)
+    set_to(sim, "hud.hidden", "1")
+    let _: u32 = watch(sim, 300u32)
+    set_to(sim, "hud.hidden", "0")
+    assert watch(sim, 2u32) == 0u32 && lines_on(sim) == 4u64
+    assert press(sim, marrow.KEY_R) == 0u32 && setting(sim, "notice_seen") == ""
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "the notice has dark behind every line, on the screen and above the crosshair, at any size" {
+    // The letters here are wider than those of the game, so its smallest screen, 320 wide, cannot be tested here.
+    for (wide, tall) in [(427i32, 240i32), (640i32, 360i32), (960i32, 540i32), (1280i32, 720i32), (3840i32, 2160i32)] {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = wide
+            s.viewport_h = tall
+        })
+        let _: u32 = watch(sim, 2u32)
+        let _: u32 = press(sim, marrow.KEY_R)
+        let _: u32 = watch(sim, 120u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.surfaces.clear() })
+        assert lines_on(sim) == 5u64
+        let fits: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            if s.surfaces.len() != 1u64 { return false }
+            let r: marrow.Rect = s.surfaces[0u64].1
+            let ok: bool = r.y >= 0.0f32 && r.y + r.h <= tall.to_f32() * 0.5f32 - 10.0f32 && (s.surfaces[0u64].2.rgba0 & 0xFFu32) >= 0xB0u32
+            for i in 0u64..s.glyphs.len() {
+                let x: f32 = s.glyphs[i].x
+                let y: f32 = s.glyphs[i].y
+                // Every line stands in the middle, so as much is free on its right as on its left.
+                ok = ok && x >= 0.0f32 && x >= r.x + 4.0f32 && y >= r.y + 4.0f32 && y + 9.0f32 * s.glyphs[i].scale <= r.y + r.h - 2.0f32
+            }
+            ok
+        })
+        assert fits
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+}
+
+test "the magic of others waits for the notice too, and is calm for who does not answer" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_watcher()
+    set_to(sim, "notice_seen", "")
+    let .Some(r) = provide { marrow.SimHost(sim) } { roots(false) } else {
+        assert false
+        return
+    }
+    match std.hot.try_box_claim<Live>(r.live) {
+        .Claimed { value } => {
+            let s: Live = move value
+            s.notice.pending = true
+            let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+        }
+        _ => { assert false }
+    }
+    let raw: Vec<u8> = Sign.pack(a_sign(1u32))
+    assert watch_after(sim, raw.clone(), 4u32) == 0u32 && lines_on(sim) >= 1u64
+    let _: u32 = watch(sim, 620u32)
+    assert is_calm(sim) && lines_on(sim) == 0u64 && setting(sim, "notice_seen") == ""
+    assert watch_after(sim, raw, 8u32) > 0u32
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "all light together rises slowly, however many lamps there are, and may go out at once" {
+    let eye: [f64; 3] = [0.0, 0.0, 0.0]
+    let was: f32 = 0.0f32
+    for i in 0u32..60u32 {
+        let many: Vec<marrow.Light> = Vec.new<marrow.Light>()
+        for k in 0u32..12u32 { many.push(lamp([k.to_f32().to_f64(), 3.0, 0.0], [1.0f32; 3], 80.0f32, 20.0f32, 0.0f32)) }
+        let now: f32 = rise_slowly(mut many, eye, was, 0.02f32)
+        assert now - was <= RISE_CALM * 0.02f32 + 0.0001f32 && now > was
+        assert many[0u64].power < 80.0f32
+        was = now
+    }
+    let none: Vec<marrow.Light> = Vec.new<marrow.Light>()
+    assert rise_slowly(mut none, eye, was, 0.02f32) == 0.0f32
+}

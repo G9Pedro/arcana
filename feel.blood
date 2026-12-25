@@ -1,0 +1,83 @@
+namespace arcana
+
+// What the ink can feel around a player. It is the same on both sides, so that what a client expects
+// and what the server decides come from the same facts.
+
+/// A slot of `player_slot_get`: the other hand.
+priv const OTHER_HAND: u16 = 40u16
+
+/// What is around a player now.
+pub struct Feel {
+    /// On the ground, in water, sneaking, dead or only watching, and in need of nothing (creative).
+    pub ground: bool
+    pub water: bool
+    pub sneak: bool
+    pub dead: bool
+    pub free: bool
+    /// Light of the sky and of lamps at the eye, `0..15`.
+    pub sky: u32
+    pub lamp: u32
+    /// How much day it is and how much it rains, `0..1`.
+    pub day: f32
+    pub rain: f32
+    /// Hashes of the names of the items in both hands.
+    pub hand: u64
+    pub other: u64
+    /// Where hostile creatures stand.
+    pub foes: Vec<[f64; 3]>
+    /// How the last acts went. Only the server hears it.
+    pub news: Vec<marrow.News>
+}
+
+/// Nothing is felt.
+pub fn Feel.none() -> Feel {
+    Feel {
+        ground: false, water: false, sneak: false, dead: false, free: false, sky: 0u32, lamp: 0u32, day: 0.5f32, rain: 0.0f32
+        hand: 0u64, other: 0u64, foes: Vec.new<[f64; 3]>(), news: Vec.new<marrow.News>()
+    }
+}
+
+/// Whether an item is in one of the hands.
+pub fn Feel.holds(f: Feel, item: str) -> bool {
+    let want: u64 = prim.id_hash_full(item)
+    f.hand == want || f.other == want
+}
+
+/// Feels around the player `id` whose eye is at `eye`. Creatures are looked for around the places in
+/// `foes`, each up to so many blocks away: that is the one thing here that costs something.
+pub fn feel_now(id: u32, eye: [f64; 3], dim: i32, foes: [([f64; 3], f32)]) -> Feel needs { marrow.WorldRead } {
+    let f: Feel = Feel.none()
+    if marrow.WorldRead.player_vitals(id) is .Some(v) {
+        f.ground = v.flags & marrow.PLAYER_FLAG_ON_GROUND != 0u32
+        f.water = v.flags & marrow.PLAYER_FLAG_IN_WATER != 0u32
+        f.sneak = v.flags & marrow.PLAYER_FLAG_SNEAKING != 0u32
+        f.dead = v.flags & marrow.PLAYER_FLAG_DEAD != 0u32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        f.free = v.game_mode == marrow.GAME_MODE_CREATIVE
+    }
+    if marrow.WorldRead.senses(id) is .Some(s) {
+        f.day = s.day
+        f.rain = s.rain
+        f.news = s.news.clone()
+    }
+    let (lamp, sky) = marrow.WorldRead.light_at(dim, std.f64.floor(eye[0u64]).to_i32(), std.f64.floor(eye[1u64]).to_i32(), std.f64.floor(eye[2u64]).to_i32())
+    f.lamp = lamp.to_u32()
+    f.sky = sky.to_u32()
+    f.hand = marrow.WorldRead.player_slot_get(id, marrow.WorldRead.player_selected_slot(id.to_u64()).to_u16()).key.bits
+    f.other = marrow.WorldRead.player_slot_get(id, OTHER_HAND).key.bits
+    for (mid, far_to) in foes {
+        // Only where a spell can reach: a query ends after so many creatures, whichever they are.
+        let r: f64 = far_to.to_f64()
+        let ids: [ai.EntityId; 128] = [ai.EntityId.null(); 128]
+        let low: marrow.Vec3d = marrow.Vec3d { x: mid[0u64] - r, y: mid[1u64] - r, z: mid[2u64] - r }
+        let high: marrow.Vec3d = marrow.Vec3d { x: mid[0u64] + r, y: mid[1u64] + r, z: mid[2u64] + r }
+        let n: u64 = marrow.WorldRead.entity_query_box(dim, low, high, mut ids).to_u64()
+        for i in 0u64..std.num.min<u64>(n, 128u64) {
+            if marrow.WorldRead.entity_get(ids[i]) is .Some(one) {
+                if one.flags & marrow.ENTITY_FLAG_HOSTILE != 0u32 && one.flags & marrow.ENTITY_FLAG_DEAD == 0u32 {
+                    f.foes.push([one.pos.x, one.pos.y, one.pos.z])
+                }
+            }
+        }
+    }
+    f
+}

@@ -1,0 +1,253 @@
+namespace arcana
+
+// How a player grows: runes that are learned, ink that comes from light, mastery that comes from
+// use, and ranks that want a gift. All of it is numbers without a world, so it can be tested.
+//
+//   wake     hold an amethyst shard and open the ring once
+//   learn    draw a rune for the first time with its token in hand
+//   master   every cast teaches; hits, kills and a true hand teach more
+//   ascend   at full mastery, cast once with the gift of the next rank in hand
+
+/// The highest rank, and the highest stage a rune can be charged to.
+pub const RANKS: u32 = 4u32
+
+/// What a player knows. Kept in the world's save.
+pub struct Book {
+    /// Whether the player can draw at all.
+    pub awake: bool
+    /// Ink left.
+    pub ink: f32
+    /// Rank of each rune, `0` when it is not learned.
+    pub rank: [u32; 7]
+    /// Mastery in the current rank.
+    pub mastery: [f32; 7]
+    /// Everything ever learned, for how much ink there is room for.
+    pub total: f32
+}
+
+/// A book with nothing in it.
+pub fn Book.empty() -> Book {
+    Book { awake: false, ink: 60.0f32, rank: [0u32; 7], mastery: [0.0f32; 7], total: 0.0f32 }
+}
+
+/// Place of a spell in the book.
+pub fn page(spell: Spell) -> u64 {
+    match spell {
+        .Lance => 0u64,
+        .Quiet => 1u64,
+        .Ward => 2u64,
+        .Cinder => 3u64,
+        .Sky => 4u64,
+        .Storm => 5u64,
+        .Dawn => 6u64,
+    }
+}
+
+/// What a spell is called, open and folded.
+pub fn name_of(spell: Spell, folded: bool) -> str {
+    match spell {
+        .Lance => if folded { "Prism" } else { "Lumen Lance" },
+        .Quiet => if folded { "Undertow" } else { "Quietfall" },
+        .Ward => if folded { "Mend" } else { "Inkward" },
+        .Cinder => if folded { "Hearth" } else { "Cindercrest" },
+        .Sky => if folded { "Blink" } else { "Skystep" },
+        .Storm => if folded { "Static" } else { "Stormcall" },
+        .Dawn => if folded { "Noon" } else { "Dawnfall" },
+    }
+}
+
+/// How a rune is drawn, in words.
+pub fn figure_of(spell: Spell) -> str {
+    match spell {
+        .Lance => "a line",
+        .Quiet => "a spiral",
+        .Ward => "a circle",
+        .Cinder => "a triangle",
+        .Sky => "a wedge",
+        .Storm => "a Z",
+        .Dawn => "a five-pointed star",
+    }
+}
+
+/// The item that teaches a rune: its name in the game, and in words.
+pub fn token_of(spell: Spell) -> (str, str) {
+    match spell {
+        .Lance => ("minecraft:amethyst_shard", "an amethyst shard"),
+        .Sky => ("minecraft:feather", "a feather"),
+        .Ward => ("minecraft:gold_ingot", "a gold ingot"),
+        .Storm => ("minecraft:copper_ingot", "a copper ingot"),
+        .Cinder => ("minecraft:blaze_powder", "blaze powder"),
+        .Quiet => ("minecraft:ender_pearl", "an ender pearl"),
+        .Dawn => ("minecraft:nether_star", "a nether star"),
+    }
+}
+
+/// The gift that lifts a rune from `rank` to the next one.
+pub fn gift_of(rank: u32) -> (str, str) {
+    match rank {
+        1u32 => ("minecraft:diamond", "a diamond"),
+        2u32 => ("minecraft:netherite_scrap", "netherite scrap"),
+        _ => ("minecraft:nether_star", "a nether star"),
+    }
+}
+
+/// The order in which runes are told of: each next one needs a little more of the world.
+pub const PATH: [Spell; 7] = [.Lance, .Sky, .Ward, .Storm, .Cinder, .Quiet, .Dawn]
+
+/// The next rune on the path that is not learned yet.
+pub fn next_rune(b: Book) -> Option<Spell> {
+    for s in PATH {
+        if b.rank[page(s)] == 0u32 {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Mastery that fills `rank`. The first rank comes quickly, the last is long work.
+pub fn mastery_full(rank: u32) -> f32 {
+    match rank {
+        1u32 => 60.0f32,
+        2u32 => 220.0f32,
+        3u32 => 700.0f32,
+        _ => 1.0e9f32,
+    }
+}
+
+/// The number of `stage` (`1..4`) in a row of four.
+pub fn pick(stage: u32, row: [f32; 4]) -> f32 {
+    row[std.num.min<u32>(if stage > 0u32 { stage - 1u32 } else { 0u32 }, 3u32).to_u64()]
+}
+
+/// Ink that a cast costs.
+pub fn cost(spell: Spell, stage: u32) -> f32 {
+    let weight: f32 = match spell {
+        .Lance => 1.0f32,
+        .Quiet => 1.3f32,
+        .Ward => 1.2f32,
+        .Cinder => 1.0f32,
+        .Sky => 0.7f32,
+        .Storm => 1.2f32,
+        .Dawn => 2.0f32,
+    }
+    weight * pick(stage, [10.0f32, 24.0f32, 52.0f32, 110.0f32])
+}
+
+/// How much ink there is room for: `100` at first, up to `320`.
+pub fn ink_room(b: Book) -> f32 {
+    std.f32.min(100.0f32 + 4.5f32 * std.f32.sqrt(b.total), 320.0f32)
+}
+
+/// Ink that comes back each second. Ink is light: it comes from the sun, a little from the moon
+/// and from lamps, and hardly at all in the dark.
+pub fn ink_flow(sky: u32, lamp: u32, day: f32, rain: f32) -> f32 {
+    let open: f32 = sky.to_f32() / 15.0f32
+    let sun: f32 = 9.0f32 * open * open * day * (1.0f32 - 0.5f32 * rain)
+    let moon: f32 = 2.5f32 * open * (1.0f32 - day)
+    let fire: f32 = 5.0f32 * (lamp.to_f32() / 15.0f32) * (lamp.to_f32() / 15.0f32)
+    1.5f32 + std.f32.max(sun + moon, fire)
+}
+
+/// The highest stage that the rune's rank and the ink allow, `0` when there is not enough ink.
+pub fn stage_room(b: Book, spell: Spell, free: bool) -> u32 {
+    if free {
+        return RANKS
+    }
+    let top: u32 = 0u32
+    for stage in 1u32..(b.rank[page(spell)] + 1u32) {
+        if cost(spell, stage) <= b.ink {
+            top = stage
+        }
+    }
+    top
+}
+
+/// How hard a spell hits: how well its rune was drawn, and how many good ones came before it.
+pub fn power_of(miss: f32, streak: u32) -> f32 {
+    let clean: f32 = 1.0f32 - part(miss, TRUE_HAND, LOOSE)
+    let base: f32 = 0.75f32 + 0.35f32 * clean
+    let ring: f32 = 1.0f32 + 0.08f32 * std.num.min<u32>(streak, 5u32).to_f32()
+    (if miss <= TRUE_HAND { base + 0.2f32 } else { base }) * ring
+}
+
+/// Adds mastery to a rune. Returns `true` when that filled its rank.
+pub fn learn(mut b: Book, spell: Spell, much: f32) -> bool {
+    let i: u64 = page(spell)
+    let rank: u32 = b.rank[i]
+    b.total += much
+    if rank == 0u32 || rank >= RANKS {
+        return false
+    }
+    let full: f32 = mastery_full(rank)
+    let before: f32 = b.mastery[i]
+    b.mastery[i] = std.f32.min(before + much, full)
+    before < full && b.mastery[i] >= full
+}
+
+/// Whether a rune waits for its gift.
+pub fn is_ripe(b: Book, spell: Spell) -> bool {
+    let i: u64 = page(spell)
+    b.rank[i] > 0u32 && b.rank[i] < RANKS && b.mastery[i] >= mastery_full(b.rank[i])
+}
+
+/// Lifts a rune to its next rank.
+pub fn ascend(mut b: Book, spell: Spell) {
+    let i: u64 = page(spell)
+    if b.rank[i] < RANKS {
+        b.rank[i] += 1u32
+        b.mastery[i] = 0.0f32
+        b.ink = ink_room(b)
+    }
+}
+
+/// Roman numeral of a rank.
+pub fn numeral(rank: u32) -> str {
+    match rank {
+        1u32 => "I",
+        2u32 => "II",
+        3u32 => "III",
+        4u32 => "IV",
+        _ => "",
+    }
+}
+
+pub const BOOK_VERSION: u32 = 1u32
+
+/// How long a packed book is. An array needs the number itself, so `Page.raw` says it again.
+pub const BOOK_BYTES: u64 = 72u64
+
+/// The book as bytes for the world's save.
+pub fn Book.pack(b: Book) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(BOOK_BYTES)
+    w.push_u32_le(BOOK_VERSION)
+    w.push_u32_le(if b.awake { 1u32 } else { 0u32 })
+    w.push_f32_le(b.ink)
+    w.push_f32_le(b.total)
+    for i in 0u64..7u64 { w.push_u32_le(b.rank[i]) }
+    for i in 0u64..7u64 { w.push_f32_le(b.mastery[i]) }
+    w.into_vec()
+}
+
+/// Reads a packed book, or `.None` when it is not one or has numbers that no book can have.
+pub fn Book.unpack(raw: [u8]) -> Option<Book> {
+    if raw.len() < BOOK_BYTES || wire.get_u32_le(raw, 0u64) != BOOK_VERSION {
+        return .None
+    }
+    let b: Book = Book.empty()
+    b.awake = wire.get_u32_le(raw, 4u64) != 0u32
+    b.ink = wire.get_f32_le(raw, 8u64)
+    b.total = wire.get_f32_le(raw, 12u64)
+    for i in 0u64..7u64 {
+        b.rank[i] = std.num.min<u32>(wire.get_u32_le(raw, 16u64 + i * 4u64), RANKS)
+        b.mastery[i] = wire.get_f32_le(raw, 44u64 + i * 4u64)
+        if !std.f32.is_finite(b.mastery[i]) || b.mastery[i] < 0.0f32 {
+            return .None
+        }
+    }
+    if !std.f32.is_finite(b.ink) || !std.f32.is_finite(b.total) || b.ink < 0.0f32 || b.total < 0.0f32 {
+        return .None
+    }
+    // More than there is room for would make spells free for hours.
+    b.ink = std.f32.min(b.ink, ink_room(b))
+    .Some(move b)
+}

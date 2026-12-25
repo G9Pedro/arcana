@@ -1,0 +1,182 @@
+namespace arcana
+
+// The hand of the magic: what a spell wants done, and who does it.
+//
+// The same code of a spell runs on both sides, and `Hand` decides what comes of it there. While a
+// picture is made nothing in the world can change: a client only notices. The server does the deeds
+// and plays the sounds that everyone hears.
+//
+//   IntoOutbox   drawing a rune, on the client    text, shaking, and sounds if the world is ours
+//   OnlyCues     a cast, on the client            shaking
+//   ForPlayer    a cast, on the server            deeds and sounds
+
+/// What a spell can ask for.
+priv service Hand {
+    /// Asks for one deed.
+    fn act(a: marrow.Act)
+    /// Asks for one of the game's sounds at a place.
+    fn sound(name: u64, at: [f64; 3], dim: i32, volume: f32, pitch: f32)
+    /// Shows a line above the hotbar.
+    fn tell(text: str, rgb: u32)
+    /// Shakes the camera by up to `degrees`; `kick` throws the view up at once.
+    fn shake(degrees: f32, kick: f32)
+}
+
+/// A sound that waits for the next tick.
+@derive(Copy)
+priv struct Note {
+    pub name: u64
+    pub at: [f64; 3]
+    pub dim: i32
+    pub volume: f32
+    pub pitch: f32
+}
+
+/// Something that only this player notices.
+priv enum Cue {
+    /// A line of text and its color.
+    Tell(str, u32),
+    /// Degrees and kick.
+    Shake(f32, f32),
+}
+
+/// Most of each kind that waits. A world that does not tick takes none, so more would only be old.
+priv const WAITING_MAX: u64 = 256u64
+
+/// What waits to be done.
+priv struct Outbox {
+    pub acts: Vec<marrow.Act>
+    pub notes: Vec<Note>
+    pub cues: Vec<Cue>
+    /// Ticks that emptied it, so that a picture can tell whether the world moves.
+    pub ticks: u32
+}
+
+priv fn outbox_open() -> u64 {
+    std.hot.box_new_shared<Outbox>(Outbox { acts: Vec.new<marrow.Act>(), notes: Vec.new<Note>(), cues: Vec.new<Cue>(), ticks: 0u32 })
+}
+
+priv fn put_cue(h: u64, c: Cue) {
+    match std.hot.try_box_claim<Outbox>(h) {
+        .Claimed { value } => {
+            let b: Outbox = move value
+            if b.cues.len() < WAITING_MAX { b.cues.push(c.clone()) }
+            let _: Option<Outbox> = std.hot.try_box_put<Outbox>(h, move b)
+        }
+        _ => {}
+    }
+}
+
+priv fn put_note(h: u64, n: Note) {
+    match std.hot.try_box_claim<Outbox>(h) {
+        .Claimed { value } => {
+            let b: Outbox = move value
+            if b.notes.len() < WAITING_MAX { b.notes.push(n) }
+            let _: Option<Outbox> = std.hot.try_box_put<Outbox>(h, move b)
+        }
+        _ => {}
+    }
+}
+
+/// Drawing on the client: all but the deeds.
+priv layer IntoOutbox(h: u64): Hand {
+    fn act(_a: marrow.Act) {}
+    fn sound(name: u64, at: [f64; 3], dim: i32, volume: f32, pitch: f32) { put_note(h, Note { name, at, dim, volume, pitch }) }
+    fn tell(text: str, rgb: u32) { put_cue(h, .Tell(text.clone(), rgb)) }
+    fn shake(degrees: f32, kick: f32) { put_cue(h, .Shake(degrees, kick)) }
+}
+
+/// A cast on the client: the server does the rest of it.
+priv layer OnlyCues(h: u64): Hand {
+    fn act(_a: marrow.Act) {}
+    fn sound(_name: u64, _at: [f64; 3], _dim: i32, _volume: f32, _pitch: f32) {}
+    fn tell(text: str, rgb: u32) { put_cue(h, .Tell(text.clone(), rgb)) }
+    fn shake(degrees: f32, kick: f32) { put_cue(h, .Shake(degrees, kick)) }
+}
+
+/// A cast on the server. `solo` is whether nobody else is online: only then may time be slowed. `digs` is the setting of
+/// the server: without it no spell takes a block, and all else that it does stays.
+priv layer ForPlayer(h: u64, solo: bool, digs: bool): Hand needs { marrow.Core } {
+    fn act(a: marrow.Act) {
+        if (a.kind == marrow.ACT_SLOW && !solo) || (a.kind == marrow.ACT_DIG && !digs) { return }
+        match std.hot.try_box_claim<Outbox>(h) {
+            .Claimed { value } => {
+                let b: Outbox = move value
+                if b.acts.len() < WAITING_MAX {
+                    b.acts.push(a)
+                } else {
+                    marrow.Core.log(marrow.LogLevel.Warn, "arcana: too many acts wait, one is lost")
+                }
+                let _: Option<Outbox> = std.hot.try_box_put<Outbox>(h, move b)
+            }
+            _ => note_busy("the outbox"),
+        }
+    }
+    fn sound(name: u64, at: [f64; 3], dim: i32, volume: f32, pitch: f32) { put_note(h, Note { name, at, dim, volume, pitch }) }
+    fn tell(_text: str, _rgb: u32) {}
+    fn shake(_degrees: f32, _kick: f32) {}
+}
+
+/// How many ticks emptied the outbox `h`. With `drop_all` it also lets go of what waits: nothing
+/// will come for it on a server that is not ours.
+priv fn outbox_ticks(h: u64, drop_all: bool) -> u32 {
+    match std.hot.try_box_claim<Outbox>(h) {
+        .Claimed { value } => {
+            let b: Outbox = move value
+            let n: u32 = b.ticks
+            if drop_all { b.notes.clear() }
+            let _: Option<Outbox> = std.hot.try_box_put<Outbox>(h, move b)
+            n
+        }
+        _ => 0u32,
+    }
+}
+
+/// Takes the cues out of the outbox `h`.
+priv fn outbox_cues(h: u64) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new<Cue>()
+    match std.hot.try_box_claim<Outbox>(h) {
+        .Claimed { value } => {
+            let b: Outbox = move value
+            if b.cues.len() > 0u64 {
+                out = std.mem.replace<Vec<Cue>>(mut b.cues, Vec.new<Cue>())
+            }
+            let _: Option<Outbox> = std.hot.try_box_put<Outbox>(h, move b)
+        }
+        _ => {}
+    }
+    out
+}
+
+// An act that was not even taken in brings no news later, so this is the only place that knows.
+priv fn note_reply(kind: u32, r: marrow.ActReply) needs { marrow.Core } {
+    let why: str = match r {
+        .Queued => return,
+        .NoPlayer => "no such player",
+        .Invalid => "not valid",
+        .Full => "too many at once",
+        .Denied => "not allowed here",
+    }
+    marrow.Core.log(marrow.LogLevel.Warn, "arcana: act ${kind} was not taken: ${why}")
+}
+
+/// Does what waits in the outbox `h`, in the name of the player `id`.
+@overflow(wrap)
+priv fn outbox_empty(h: u64, id: u32) needs { marrow.Core, marrow.WorldWrite } {
+    match std.hot.try_box_claim<Outbox>(h) {
+        .Claimed { value } => {
+            let b: Outbox = move value
+            for a in b.acts {
+                note_reply(a.kind, marrow.WorldWrite.act(id, a))
+            }
+            for n in b.notes {
+                marrow.WorldWrite.play_sound(n.name, 0u64, n.dim, point(n.at), n.volume, n.pitch, 0u16)
+            }
+            b.acts.clear()
+            b.notes.clear()
+            b.ticks += 1u32
+            let _: Option<Outbox> = std.hot.try_box_put<Outbox>(h, move b)
+        }
+        _ => note_busy("the outbox"),
+    }
+}

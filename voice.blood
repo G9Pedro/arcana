@@ -1,0 +1,172 @@
+namespace arcana
+
+// The voice of the ink: one sound that follows the hand, made a few milliseconds before it is heard.
+//
+// The pen is a finger on a glass. How fast it moves is how loud it sings, how long the line is is how
+// high, and a little grit rides on top like chalk. When the ink knows what it is, the glass finds the
+// note of the spell and a fifth joins it. A charged rune hums the same note, deeper, with one more
+// partial for each stage.
+//
+// All of it is a pure function of `Voice` and `Wish`, so a test can listen to it without a sound card.
+
+/// Samples in a second.
+pub const VOICE_RATE: f32 = 48000.0f32
+
+/// What the voice should sound like now.
+@derive(Copy)
+pub struct Wish {
+    /// How fast the pen moves, `0..1`.
+    pub speed: f32 = 0.0f32
+    /// How long the line is, in blocks.
+    pub long: f32 = 0.0f32
+    /// How sure the ink is, `0..1`.
+    pub sure: f32 = 0.0f32
+    /// The note of the spell in hertz, or `0` when there is none yet.
+    pub note: f32 = 0.0f32
+    /// How far a held rune is charged, `0..4`.
+    pub charge: f32 = 0.0f32
+}
+
+/// Where the voice is in its waves. All zero is silence.
+@derive(Copy)
+pub struct Voice {
+    pub glass: f32 = 0.0f32
+    pub fifth: f32 = 0.0f32
+    pub deep: f32 = 0.0f32
+    pub sway: f32 = 0.0f32
+    /// The hertz of the glass, which slides and never jumps.
+    pub hertz: f32 = 330.0f32
+    /// How loud each part is, smoothed.
+    pub sing: f32 = 0.0f32
+    pub join: f32 = 0.0f32
+    pub hum: f32 = 0.0f32
+    pub grit: f32 = 0.0f32
+    /// The memory of the filter that makes chalk out of noise.
+    pub low: f32 = 0.0f32
+    pub band: f32 = 0.0f32
+    pub seed: u32 = 1u32
+}
+
+/// The note that a spell is known by: one scale for all of them, so that no two spells clash.
+pub fn note_of(spell: Spell) -> f32 {
+    match spell {
+        .Quiet => 293.66f32,
+        .Ward => 349.23f32,
+        .Cinder => 392.0f32,
+        .Lance => 440.0f32,
+        .Storm => 523.25f32,
+        .Sky => 587.33f32,
+        .Dawn => 698.46f32,
+    }
+}
+
+priv fn wrapped(phase: f32) -> f32 {
+    phase - std.f32.floor(phase)
+}
+
+/// Writes the next `out.len()` samples of `v`, on the way to `w`.
+@overflow(wrap)
+pub fn voice_fill(mut v: Voice, w: Wish, mut out: [i16]) {
+    let step: f32 = 1.0f32 / VOICE_RATE
+    let free: f32 = 330.0f32 * std.f32.exp(0.12f32 * std.f32.min(w.long, 6.0f32))
+    let goal: f32 = if w.note > 0.0f32 { math.lerp(free, w.note, math.clamp01(w.sure * 1.5f32)) } else { free }
+    let charged: f32 = math.clamp_f32(w.charge, 0.0f32, 4.0f32)
+    let speed: f32 = math.clamp01(w.speed)
+    let sing: f32 = 0.16f32 * std.f32.sqrt(speed) + 0.10f32 * math.clamp01(w.sure)
+    let join: f32 = 0.09f32 * math.clamp01(w.sure)
+    let hum: f32 = 0.07f32 * charged
+    let grit: f32 = 0.20f32 * speed
+    // About 15 ms to get louder or softer, 40 ms to slide: quick for the hand, slow for a click.
+    let soft: f32 = 1.0f32 - std.f32.exp(-step / 0.015f32)
+    let slide: f32 = 1.0f32 - std.f32.exp(-step / 0.040f32)
+    for i in 0u64..out.len() {
+        v.hertz += (goal - v.hertz) * slide
+        v.sing += (sing - v.sing) * soft
+        v.join += (join - v.join) * soft
+        v.hum += (hum - v.hum) * soft
+        v.grit += (grit - v.grit) * soft
+        v.sway = wrapped(v.sway + 5.1f32 * step)
+        let bend: f32 = 1.0f32 + 0.004f32 * std.f32.sin(TAU * v.sway)
+        v.glass = wrapped(v.glass + v.hertz * bend * step)
+        v.fifth = wrapped(v.fifth + v.hertz * 1.5f32 * step)
+        v.deep = wrapped(v.deep + v.hertz * 0.25f32 * step)
+
+        let a: f32 = TAU * v.glass
+        let glass: f32 = std.f32.sin(a) + 0.35f32 * std.f32.sin(2.0f32 * a) + 0.12f32 * std.f32.sin(5.0f32 * a)
+        let b: f32 = TAU * v.deep
+        // One more partial for each stage. It comes from the smoothed hum, or a new stage would click.
+        let full: f32 = v.hum / 0.07f32
+        let deep: f32 = std.f32.sin(b)
+            + 0.5f32 * math.clamp01(full - 1.0f32) * std.f32.sin(2.0f32 * b)
+            + 0.4f32 * math.clamp01(full - 2.0f32) * std.f32.sin(3.0f32 * b)
+            + 0.3f32 * math.clamp01(full - 3.0f32) * std.f32.sin(5.0f32 * b)
+
+        // Chalk: noise through a narrow filter near 3 kHz.
+        v.seed = v.seed * 1664525u32 + 1013904223u32
+        let noise: f32 = (v.seed >> 8u32).to_f32() / 8388608.0f32 - 1.0f32
+        let high: f32 = noise - v.low - 0.6f32 * v.band
+        v.band += 0.39f32 * high
+        v.low += 0.39f32 * v.band
+
+        let sum: f32 = v.sing * glass + v.join * std.f32.sin(TAU * v.fifth) + v.hum * deep + v.grit * 0.25f32 * v.band
+        // Bends into the ceiling instead of hitting it.
+        let held: f32 = sum / (1.0f32 + std.f32.abs(sum))
+        out[i] = std.f32.round(held * 32000.0f32).to_i32().to_i16()
+    }
+}
+
+priv fn loudest(pcm: [i16]) -> i32 {
+    let top: i32 = 0i32
+    for x in pcm {
+        let y: i32 = x.to_i32()
+        top = std.num.max<i32>(top, if y < 0i32 { -y } else { y })
+    }
+    top
+}
+
+test "the voice is silent at rest, sings with the hand, and falls silent again" {
+    let v: Voice = Voice {}
+    let pcm: [i16; 4800] = [0i16; 4800]
+    voice_fill(mut v, Wish {}, mut pcm)
+    assert loudest(pcm) == 0i32
+    voice_fill(mut v, Wish { speed: 0.8f32, long: 1.0f32 }, mut pcm)
+    assert loudest(pcm) > 2000i32
+    for _ in 0u32..5u32 {
+        voice_fill(mut v, Wish {}, mut pcm)
+    }
+    assert loudest(pcm) <= 1i32
+}
+
+test "a sudden change of the hand does not click, and nothing gets too loud" {
+    let v: Voice = Voice {}
+    let last: i32 = 0i32
+    let jump: i32 = 0i32
+    let top: i32 = 0i32
+    for k in 0u32..40u32 {
+        let pcm: [i16; 480] = [0i16; 480]
+        // The worst hand: all or nothing each 10 ms, without the noise of the chalk.
+        let on: f32 = (k % 2u32).to_f32()
+        voice_fill(mut v, Wish { sure: on, note: note_of(.Dawn), charge: 4.0f32 * on }, mut pcm)
+        for x in pcm {
+            let y: i32 = x.to_i32()
+            jump = std.num.max<i32>(jump, if y > last { y - last } else { last - y })
+            last = y
+        }
+        top = std.num.max<i32>(top, loudest(pcm))
+    }
+    assert jump < 3200i32
+    assert top < 20000i32
+}
+
+test "the same hand always makes the same sound, however it is cut" {
+    let a: Voice = Voice {}
+    let b: Voice = Voice {}
+    let whole: [i16; 960] = [0i16; 960]
+    let half: [i16; 480] = [0i16; 480]
+    let w: Wish = Wish { speed: 0.5f32, long: 2.0f32, sure: 0.3f32, note: note_of(.Storm), charge: 0.0f32 }
+    voice_fill(mut a, w, mut whole)
+    voice_fill(mut b, w, mut half)
+    for i in 0u64..480u64 { assert whole[i] == half[i] }
+    voice_fill(mut b, w, mut half)
+    for i in 0u64..480u64 { assert whole[i + 480u64] == half[i] }
+}

@@ -1,0 +1,263 @@
+namespace arcana
+
+// The light of the spells: a line, a spiral, a circle and a triangle. `skies` has the rest, and `solids` the
+// solid things that stand in this light.
+//
+// A `Cast` is only a time and the places it needs, and `paint_cast` makes its lights from them.
+
+/// How much of its light a lamp may leave in the air: its power times its haze. A halo is around a flame; with more of it
+/// the whole picture gets the color of the spell, most of all at night.
+pub const AIR: f32 = 0.5f32
+
+/// The same for a lamp that is weak but reaches far: its haze times its reach.
+pub const AIR_WIDE: f32 = 2.9f32
+
+/// And for all lamps of a spell together: many small ones fill the air like a large one.
+pub const AIR_ALL: f32 = 0.8f32
+
+/// Paints one spell. One that was cut off goes out as a whole, whatever it was just doing.
+pub fn paint_cast(mut out: Vec<marrow.Light>, c: Cast) {
+    let from: u64 = out.len()
+    if c.t < c.last { paint_whole(mut out, c) }
+    paint_marks(mut out, c)
+    let air: f32 = 0.0f32
+    for i in from..out.len() {
+        if out[i].power > 0.0f32 {
+            out[i].haze = std.f32.min(out[i].haze, std.f32.min(AIR / out[i].power, AIR_WIDE / std.f32.max(out[i].reach, 0.01f32)))
+            air += out[i].power * out[i].haze
+        }
+    }
+    if air > AIR_ALL {
+        for i in from..out.len() { if out[i].power > 0.0f32 { out[i].haze *= AIR_ALL / air } }
+    }
+    if c.calm && c.t < 0.35f32 {
+        // For who wants fewer flashes nothing is there at once.
+        for i in from..out.len() {
+            if out[i].glow > 0.0f32 { out[i].glow *= c.t / 0.35f32 }
+        }
+    }
+    if c.cut >= 0.0f32 {
+        let left: f32 = 1.0f32 - part(c.cut, 0.0f32, CUT)
+        for i in from..out.len() {
+            out[i].power *= left
+            out[i].glow *= left
+            out[i].haze *= left
+        }
+    }
+}
+
+priv fn paint_whole(mut out: Vec<marrow.Light>, c: Cast) {
+    if c.folded {
+        match c.spell {
+            .Lance => paint_prism(mut out, c),
+            .Quiet => paint_undertow(mut out, c),
+            .Ward => paint_mend(mut out, c),
+            .Cinder => paint_cinder(mut out, c),
+            .Sky => paint_blink(mut out, c),
+            .Storm => paint_static(mut out, c),
+            .Dawn => paint_noon(mut out, c),
+        }
+        return
+    }
+    match c.spell {
+        .Lance => paint_lance(mut out, c),
+        .Quiet => paint_quiet(mut out, c),
+        .Ward => paint_ward(mut out, c),
+        .Cinder => paint_cinder(mut out, c),
+        .Sky => paint_sky(mut out, c),
+        .Storm => paint_storm(mut out, c),
+        .Dawn => paint_dawn(mut out, c),
+    }
+}
+
+/// Seconds that what a spell leaves behind is still seen after it has ended. It does nothing more by then.
+pub fn linger(spell: Spell, folded: bool) -> f32 {
+    match spell {
+        .Lance => if folded { 1.6f32 } else { 1.0f32 },
+        .Quiet => if folded { 2.0f32 } else { 0.0f32 },
+        .Ward => if folded { MEND_STAYS - 1.8f32 } else { 0.0f32 },
+        .Cinder => 2.0f32,
+        .Sky => if folded { 1.8f32 } else { 2.2f32 },
+        .Storm => if folded { 0.0f32 } else { 2.0f32 },
+        .Dawn => 0.0f32,
+    }
+}
+
+// What is left on the ground: it shows after the spell has ended, too.
+priv fn paint_marks(mut out: Vec<marrow.Light>, c: Cast) {
+    let t: f32 = c.t
+    let end: f32 = c.last + linger(c.spell, c.folded)
+    match c.spell {
+        .Lance => {
+            if c.folded {
+                // Each color stains the place where it ended.
+                let on: f32 = part(t, 0.18f32, 0.24f32) * (1.0f32 - ease_in(part(t, 0.8f32, end)))
+                for i in 0u64..c.ground.len() {
+                    let (_, hits) = c.ground[i]
+                    let at: [f64; 3] = ray_ends(c, i)
+                    if hits > 0.0f32 && on > 0.0f32 { out.push(pool([at[0u64], at[1u64] + 0.12, at[2u64]], 0.95f32, color(HUES[i % 5u64]), 3.4f32 * on)) }
+                }
+            } else if c.hit {
+                // The hole stays hot, and cools from cyan to dark blue.
+                let cold: f32 = part(t, 0.1f32, end)
+                let big: f32 = pick(c.stage, [0.55f32, 0.75f32, 2.3f32, 5.6f32])
+                if t > LANCE_FLIES { out.push(pool(along(c.to, c.normal, 0.10f32), big, cool(ramp(.Lance), 0.25f32 + 0.75f32 * cold), 4.5f32 * (1.0f32 - cold) * (1.0f32 - cold))) }
+            }
+        }
+        .Sky => {
+            if c.folded {
+                // The ground is dark where the crack stood.
+                let on: f32 = part(t, 0.05f32, 0.3f32) * (1.0f32 - part(t, 1.6f32, end))
+                let d: [f32; 3] = unit(between(c.from, c.to))
+                let across: [f32; 3] = [-d[2u64], 0.0f32, d[0u64]]
+                let mid: [f64; 3] = [c.from[0u64], c.foot[1u64] + 0.06, c.from[2u64]]
+                if on > 0.0f32 { out.push(stripe(along(mid, across, -0.75f32), along(mid, across, 0.75f32), 0.30f32, 5.0f32 * on)) }
+            }
+        }
+        _ => {}
+    }
+}
+
+// A direction on the half ball around `n`.
+priv fn scatter(n: [f32; 3], seed: u32, i: u32) -> [f32; 3] {
+    let z: f32 = chance(seed, i * 3u32) * 2.0f32 - 1.0f32
+    let a: f32 = TAU * chance(seed, i * 3u32 + 1u32)
+    let r: f32 = std.f32.sqrt(std.f32.max(1.0f32 - z * z, 0.0f32))
+    let d: [f32; 3] = [r * std.f32.cos(a), z, r * std.f32.sin(a)]
+    unit([d[0u64] + n[0u64] * 1.15f32, d[1u64] + n[1u64] * 1.15f32, d[2u64] + n[2u64] * 1.15f32])
+}
+
+// ---------------------------------------------------------------------------
+// Lumen Lance
+// ---------------------------------------------------------------------------
+
+priv fn paint_lance(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Lance)
+    let t: f32 = c.t
+    let s: u32 = c.stage
+    let d: [f32; 3] = between(c.from, c.to)
+    let len: f32 = std.f32.max(std.f32.sqrt(dot(d, d)), 0.01f32)
+    let big: f32 = pick(s, [1.0f32, 1.7f32, 3.6f32, 11.0f32])
+    let over: f32 = std.f32.max(t - LANCE_FLIES - lance_holds(s), 0.0f32)
+    let env: f32 = part(t, 0.0f32, LANCE_FLIES) * std.f32.exp(-over * 6.0f32)
+    if env > 0.01f32 {
+        out.push(rod_light(c.from, c.to, r.main, 1.7f32 * len * env * std.f32.min(c.strength, 1.4f32) * std.f32.sqrt(big), 11.0f32 + 3.0f32 * s.to_f32() * std.f32.sqrt(std.f32.sqrt(big))))
+    }
+    let hit: f32 = t - LANCE_FLIES
+    if !c.hit || hit <= 0.0f32 { return }
+    let burst: f32 = std.f32.exp(-over * 5.0f32)
+    if burst > 0.01f32 {
+        out.push(lamp(along(c.to, c.normal, 0.35f32 + 0.1f32 * big), r.main, 12.0f32 * burst * big, 12.0f32 + 4.0f32 * s.to_f32(), 0.05f32))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quietfall: a ball of nothing that takes the light, and gives it back all at once.
+// ---------------------------------------------------------------------------
+
+priv fn paint_quiet(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Quiet)
+    let t: f32 = c.t
+    let s: u32 = c.stage
+    let home: [f64; 3] = quiet_home(c)
+    let big: f32 = pick(s, [1.0f32, 1.35f32, 2.1f32, 5.6f32])
+    let fly: f32 = 0.38f32
+    let end: f32 = QUIET_END
+    let way: [f32; 3] = between(c.from, home)
+    let at: [f64; 3] = along(c.from, way, ease_in(t / fly) * 0.5f32 + 0.5f32 * part(t, 0.0f32, fly))
+    let ground: [f64; 3] = [home[0u64], c.foot[1u64] + 0.3, home[2u64]]
+    if t < end {
+        let open: f32 = ease_back(part(t, fly, fly + 0.32f32))
+        let shut: f32 = ease_in(part(t, end - 0.22f32, end))
+        let size: f32 = (0.13f32 + 0.45f32 * open) * (1.0f32 - 0.92f32 * shut) * math.lerp(1.0f32, big, ease_out(part(t, fly, end)))
+        // Absolutely black and empty. It takes light from everything near it, most of all just before it closes.
+        let hole: marrow.Light = ball(at, size, [1.0f32; 3], -9.0f32)
+        hole.power = -(1.0f32 + 5.0f32 * open + 9.0f32 * shut) * big
+        hole.reach = 7.0f32 * (0.5f32 + 0.7f32 * std.f32.sqrt(big))
+        hole.haze = 0.05f32
+        out.push(hole)
+        // The world behind it is drawn in.
+        out.push(bend(at, size * 1.05f32, size * 1.3f32, -0.42f32 * size * open))
+        // One ring, closed and still.
+        let eye: [f32; 3] = unit(between(at, c.caster))
+        let disc: Plane = Plane.facing(at, unit([0.20f32 + eye[0u64] * 0.35f32, 1.0f32, 0.12f32 + eye[2u64] * 0.35f32]))
+        let line_wide: f32 = std.f32.max(PX * 0.75f32 * std.f32.sqrt(big), PX * 0.5f32)
+        let l: marrow.Light = ring(disc, size * 1.55f32, 0.0f32, TAU, line_wide, r.main, 3.2f32, 0.0f32)
+        l.power = (1.0f32 + 4.5f32 * open) * (1.0f32 - shut) * big
+        l.reach = 7.0f32 + 4.0f32 * s.to_f32()
+        l.haze = 0.04f32
+        out.push(l)
+        return
+    }
+    // Two frames of nothing, then all of the light comes back.
+    let b: f32 = t - end - 0.07f32
+    if b < 0.0f32 {
+        if c.calm { return }
+        out.push(lamp(at, [1.0f32, 1.0f32, 1.0f32], -30.0f32 * big, 12.0f32 + 6.0f32 * s.to_f32(), 0.3f32))
+        return
+    }
+    let slow: f32 = pick(s, [1.0f32, 0.9f32, 0.7f32, 0.3f32])
+    let burst: f32 = if c.calm { ease_out(part(b, 0.0f32, 0.5f32)) * std.f32.exp(-std.f32.max(b - 0.5f32, 0.0f32) * 3.0f32 * slow) } else { std.f32.exp(-b * 7.0f32 * slow) }
+    let nova: marrow.Light = ball(at, 0.62f32 * big * (if c.calm { burst } else { 1.0f32 - part(b * slow, 0.05f32, 0.34f32) }), mix(r.main, r.hot, 0.45f32), 2.4f32)
+    nova.power = 26.0f32 * burst * big * big
+    nova.reach = 14.0f32 + 8.0f32 * s.to_f32()
+    nova.haze = 0.05f32
+    out.push(nova)
+    // The bite glows violet along its edge and is black in its depth. Both go slowly.
+    let old: f32 = part(b, 0.05f32, c.last - end)
+    let bite: f32 = pick(s, [1.0f32, 2.4f32, 6.0f32, 19.0f32])
+    out.push(ring_pool(Plane.facing(home, c.normal), bite * 0.92f32, cool(r, 0.45f32 + 0.5f32 * old), 5.0f32 * bite * (1.0f32 - old) * (1.0f32 - old) * part(b, 0.0f32, 0.2f32), 1.6f32 + 0.5f32 * bite, 0.5f32))
+    let deep: marrow.Light = pool(if s == 1u32 { ground } else { along(home, c.normal, -0.55f32 * bite) }, 0.62f32 * bite, [1.0f32; 3], -1.1f32 * part(b, 0.1f32, 0.5f32) * (1.0f32 - part(old, 0.7f32, 1.0f32)))
+    out.push(deep)
+}
+
+// ---------------------------------------------------------------------------
+// Inkward
+// ---------------------------------------------------------------------------
+
+priv fn paint_ward(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Ward)
+    let t: f32 = c.t
+    let radius: f32 = ward_size(c.stage)
+    let feet: [f64; 3] = feet_of(c)
+    let up: f32 = ward_up(c)
+    // A soft lamp above, so that the ones inside stand in warm light with a shadow under them.
+    out.push(lamp([feet[0u64], feet[1u64] + (0.95f32 * radius).to_f64(), feet[2u64]], r.main, 3.0f32 * up + 5.0f32 * std.f32.exp(-t * 6.0f32), 9.0f32, 0.01f32))
+    // Where the glass comes out of the ground the ground glows, whatever its shape.
+    let strong: f32 = 7.0f32 * radius * up * (1.0f32 + 1.2f32 * std.f32.exp(-t * 4.0f32)) * (1.0f32 - 0.5f32 * c.dim_by)
+    out.push(ring_pool(Plane.facing([feet[0u64], feet[1u64] + 0.10, feet[2u64]], [0.0f32, 1.0f32, 0.0f32]), radius * 0.99f32, r.main, strong, 1.1f32, 0.25f32))
+    // A blow that it kept off shines where it struck.
+    let hurt: f32 = if c.kept > 0.0f32 { 1.0f32 - part(c.front, 0.05f32, 0.75f32) } else { 0.0f32 }
+    if hurt > 0.0f32 {
+        let a: f32 = ward_side(c)
+        out.push(lamp([feet[0u64] + (radius * 1.1f32 * std.f32.cos(a)).to_f64(), feet[1u64] + 1.1, feet[2u64] + (radius * 1.1f32 * std.f32.sin(a)).to_f64()], r.main, 6.0f32 * hurt * hurt, 6.0f32, 0.03f32))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cindercrest
+// ---------------------------------------------------------------------------
+
+priv fn paint_cinder(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Cinder)
+    let big: f32 = pick(c.stage, [1.0f32, 1.2f32, 1.7f32, 3.0f32])
+    let pace: f32 = 1.0f32 / fire_speed(c.stage)
+    // Every fourth place carries the light of its neighbors.
+    for i in 0u64..c.ground.len() {
+        if i % 4u64 != 1u64 { continue }
+        let (foot, dist) = c.ground[i]
+        if dist < 0.0f32 { continue }
+        let id: u32 = i.to_u32()
+        let t: f32 = c.t - dist * pace
+        let own: f32 = fire_lives(c, id)
+        if t <= 0.0f32 || t >= own { continue }
+        let q: f32 = t / own
+        let crest: f32 = std.f32.exp(-t * 4.5f32)
+        let flick: f32 = 0.92f32 + 0.08f32 * std.f32.sin(c.t * 9.0f32 + 5.0f32 * chance(c.seed, 500u32 + id))
+        // The caster stands in the first of it: lit air right before the eye would color all that they see.
+        let near: f32 = if c.folded { 1.0f32 } else { math.clamp01(dist / 14.0f32) }
+        let l: marrow.Light = lamp([foot[0u64], foot[1u64] + 0.75, foot[2u64]], cool(r, 0.42f32 + 0.3f32 * q), (1.9f32 + 5.0f32 * crest) * flick * (1.0f32 - q) * big, 5.5f32 + 2.0f32 * big, 0.03f32 * near)
+        l.soft = 0.3f32
+        out.push(l)
+    }
+}

@@ -1,0 +1,88 @@
+namespace arcana
+
+// Every light of the mod is made here, one function for each kind, so that how a kind is drawn is decided in one place.
+//
+//   ball, line, ring   seen themselves, and light nothing until they get `power`
+//   lamp, rod_light    not seen, light what is around them, and throw shadows
+//   wash               a lamp without shadows, for wide or many lights: a shadow costs a ray for each pixel
+//   pool, ring_pool, stripe   marks: light or soot that lies on whatever the ground is like
+//   bend               bent air
+
+// Pixels of the size of a block's in what a seal is drawn with. A ball without them has a clean round edge.
+priv const DRAWN: u32 = marrow.LIGHT_PIXEL
+priv const ROUND: u32 = 0u32
+priv const LAMP: u32 = marrow.LIGHT_PIXEL
+priv const MARK: u32 = marrow.LIGHT_PIXEL | marrow.LIGHT_NO_SHADOW
+
+// Something that is seen. The engine would let it go one pixel after another (`fade`); here it gets thinner as a whole.
+priv fn seen(light: marrow.Light, width: f32, glow: f32, gone: f32, flags: u32) -> marrow.Light {
+    let l: marrow.Light = light
+    let left: f32 = 1.0f32 - math.clamp01(gone)
+    l.width = width * left
+    l.glow = if left > 0.02f32 { glow } else { 0.0f32 }
+    l.power = 0.0f32
+    l.reach = 0.0f32
+    l.haze = 0.0f32
+    l.flags = flags
+    l
+}
+
+priv fn ball(at: [f64; 3], width: f32, c: [f32; 3], glow: f32) -> marrow.Light {
+    seen(marrow.Light.orb(at, width, c), width, glow, if width > 0.0f32 { 0.0f32 } else { 1.0f32 }, ROUND)
+}
+
+priv fn line(p: Plane, a: [f32; 2], b: [f32; 2], width: f32, c: [f32; 3], glow: f32, gone: f32) -> marrow.Light {
+    seen(marrow.Light.stroke(p.pos, p.right, p.normal, a, b, width, c), width, glow, gone, DRAWN)
+}
+
+priv fn ring(p: Plane, radius: f32, from: f32, sweep: f32, width: f32, c: [f32; 3], glow: f32, gone: f32) -> marrow.Light {
+    seen(marrow.Light.ring(p.pos, p.right, p.normal, radius, from, sweep, width, c), width, glow, gone, DRAWN)
+}
+
+priv fn lit_by(light: marrow.Light, power: f32, reach: f32, haze: f32, soft: f32, flags: u32) -> marrow.Light {
+    let l: marrow.Light = light
+    l.width = 0.0f32
+    l.glow = 0.0f32
+    l.power = power
+    l.reach = reach
+    l.haze = haze
+    l.soft = soft
+    l.flags = flags
+    l
+}
+
+priv fn lamp(at: [f64; 3], c: [f32; 3], power: f32, reach: f32, haze: f32) -> marrow.Light {
+    lit_by(marrow.Light.orb(at, 0.0f32, c), power, reach, haze, 0.2f32, LAMP)
+}
+
+priv fn rod_light(a: [f64; 3], b: [f64; 3], c: [f32; 3], power: f32, reach: f32) -> marrow.Light {
+    lit_by(marrow.Light.beam(a, b, 0.0f32, c), power, reach, 0.05f32, 0.2f32, LAMP)
+}
+
+priv fn wash(at: [f64; 3], c: [f32; 3], power: f32, reach: f32, haze: f32, soft: f32) -> marrow.Light {
+    lit_by(marrow.Light.orb(at, 0.0f32, c), power, reach, haze, soft, MARK)
+}
+
+// Even within `wide`, then soon nothing. Below zero it is soot.
+priv fn pool(at: [f64; 3], wide: f32, c: [f32; 3], strong: f32) -> marrow.Light {
+    wash(at, c, strong * wide * wide, 1.35f32 * wide, 0.0f32, wide)
+}
+
+// A band of light on the ground, `reach` wide to each side.
+priv fn ring_pool(p: Plane, radius: f32, c: [f32; 3], power: f32, reach: f32, soft: f32) -> marrow.Light {
+    lit_by(marrow.Light.ring(p.pos, p.right, p.normal, radius, 0.0f32, TAU, 0.0f32, c), power, reach, 0.0f32, soft, MARK)
+}
+
+// A dark stripe on the ground.
+priv fn stripe(a: [f64; 3], b: [f64; 3], wide: f32, strong: f32) -> marrow.Light {
+    let d: [f32; 3] = between(a, b)
+    // A beam spreads its power over half a turn along its length.
+    let power: f32 = -strong * wide * std.f32.sqrt(dot(d, d)) * 2.0f32 / TAU
+    lit_by(marrow.Light.beam(a, b, 0.0f32, [1.0f32; 3]), power, 1.4f32 * wide, 0.0f32, wide, MARK)
+}
+
+// The engine takes the picture from beside the place, whatever stands there, so a strong bend copies what is near.
+// Air that draws the picture behind it in (`by` below zero) or pushes it apart.
+priv fn bend(at: [f64; 3], radius: f32, wide: f32, by: f32) -> marrow.Light {
+    marrow.Light.lens(at, radius, wide, by)
+}

@@ -1,0 +1,418 @@
+namespace arcana
+
+// The light of the leap, the storm and the falling sun, and of the folded form of every spell. `solids` has the
+// solid things that stand in it.
+
+// ---------------------------------------------------------------------------
+// Skystep
+// ---------------------------------------------------------------------------
+
+priv fn kickoff(mut out: Vec<marrow.Light>, at: [f64; 3], t: f32, big: f32, r: Ramp) {
+    if t < 0.0f32 { return }
+    let slow: f32 = 1.0f32 / std.f32.sqrt(big)
+    let burst: f32 = std.f32.exp(-t * 5.0f32 * slow)
+    out.push(lamp([at[0u64], at[1u64] + (0.8f32 * big).to_f64(), at[2u64]], r.main, 7.0f32 * burst * big * big, 8.0f32 + 7.0f32 * big, 0.0f32))
+}
+
+priv fn paint_sky(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Sky)
+    let s: u32 = c.stage
+    if c.t < 1.4f32 { kickoff(mut out, c.foot, c.t, pick(s, [0.8f32, 1.0f32, 1.3f32, 1.9f32]), r) }
+    if c.mark >= 0.0f32 { kickoff(mut out, c.to, c.t - c.mark, pick(s, [1.0f32, 1.0f32, 2.2f32, 5.0f32]), r) }
+    if c.mark < 0.0f32 && s >= 3u32 && c.t > 0.3f32 {
+        // It burns brighter the longer it falls.
+        out.push(lamp([c.caster[0u64], c.caster[1u64] - 2.2, c.caster[2u64]], r.main, 5.0f32 * part(c.t, 0.3f32, 1.5f32), 12.0f32, 0.05f32))
+    }
+}
+
+priv fn paint_blink(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Sky)
+    let (here, there) = blink_opens(c.t)
+    let d: [f32; 3] = between(c.from, c.to)
+    let n: [f32; 3] = unit([d[0u64], 0.0f32, d[2u64] + 0.001f32])
+    let back: [f64; 3] = [c.from[0u64], c.foot[1u64] + 1.3, c.from[2u64]]
+    let ahead: [f64; 3] = blink_there(c)
+    ahead[1u64] += 1.3
+    // The lips light what stands around: one lamp on each side, for the crack itself has no light.
+    if here > 0.02f32 {
+        out.push(lamp(along(back, n, -0.5f32), r.main, 7.0f32 * here, 9.0f32, 0.03f32))
+        out.push(lamp(along(back, n, 0.5f32), r.main, 7.0f32 * here, 9.0f32, 0.0f32))
+    }
+    if there > 0.02f32 {
+        out.push(lamp(along(ahead, n, -0.5f32), r.main, 6.0f32 * there, 9.0f32, 0.03f32))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stormcall
+// ---------------------------------------------------------------------------
+
+/// How high above its goal the rune of a storm hangs.
+pub fn storm_high(stage: u32) -> f32 {
+    pick(stage, [15.0f32, 18.0f32, 24.0f32, 36.0f32])
+}
+
+/// Seconds that the light of a bolt is seen. Longer than the time to the next one, so a storm is one light and not many flashes.
+priv const STRIKE_FOR: f32 = 0.75f32
+
+// How bright a bolt is `q` seconds after it fell: all of it at once, then it holds, then it fades.
+priv fn strike_light(q: f32) -> f32 {
+    let u: f32 = part(q, 0.12f32, STRIKE_FOR)
+    (1.0f32 - u) * (1.0f32 - u * u)
+}
+
+priv fn paint_storm(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Storm)
+    let s: u32 = c.stage
+    let t: f32 = c.t
+    let high: f32 = storm_high(s)
+    let wide: f32 = pick(s, [2.0f32, 3.0f32, 4.5f32, 9.0f32])
+    let gone: f32 = part(t, c.last - 0.5f32, c.last)
+    let open: f32 = ease_out(part(t, 0.0f32, 0.22f32))
+    // The seal in the sky lights the place under it.
+    let rim: marrow.Light = ring(Plane.facing([c.to[0u64], c.to[1u64] + high.to_f64() - 0.4, c.to[2u64]], [0.0f32, -1.0f32, 0.0f32]), wide * open, 0.0f32, TAU, 0.0f32, r.main, 0.0f32, 0.0f32)
+    rim.power = 45.0f32 * wide * (1.0f32 - gone) * open
+    rim.reach = high * 1.5f32
+    rim.haze = 0.02f32
+    rim.soft = 0.5f32
+    out.push(rim)
+    // Only the first bolt lights the place. Its light comes up once and then goes down until the storm is over. The others are
+    // seen, but bring no light of their own: so many so fast would be a flicker, above all next to the caster.
+    if c.spots.len() > 0u64 {
+        let one: Spot = c.spots[0u64]
+        let q: f32 = t - one.t
+        let left: f32 = 1.0f32 - part(q, 0.3f32, std.f32.max(c.last - 0.2f32 - one.t, 0.75f32))
+        let hit: marrow.Light = lamp([one.at[0u64], one.at[1u64] + 1.1, one.at[2u64]], mix(r.main, r.hot, 0.5f32), 20.0f32 * part(q, 0.0f32, 0.12f32) * left * (0.7f32 + 0.3f32 * s.to_f32()), 20.0f32, 0.04f32)
+        hit.soft = 0.3f32
+        out.push(hit)
+    }
+}
+
+priv fn math_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+priv fn paint_static(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Storm)
+    let t: f32 = c.t
+    let gone: f32 = part(t, c.last - 0.5f32, c.last)
+    let feet: [f64; 3] = feet_of(c)
+    out.push(lamp([feet[0u64], feet[1u64] + 0.8, feet[2u64]], r.main, (2.2f32 + 0.2f32 * std.f32.sin(t * 4.0f32)) * part(t, 0.0f32, 0.2f32) * (1.0f32 - gone), 7.0f32, 0.02f32))
+    let n: u64 = c.spots.len()
+    for i in 0u64..std.num.min<u64>(n, 3u64) {
+        let one: Spot = c.spots[n - 1u64 - i]
+        let q: f32 = t - one.t
+        if q < STRIKE_FOR { out.push(lamp([one.at[0u64], one.at[1u64] + 0.5, one.at[2u64]], mix(r.main, r.hot, 0.4f32), 8.0f32 * strike_light(q), 10.0f32, 0.05f32)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dawnfall: a sun is born over a place, and falls on it.
+// ---------------------------------------------------------------------------
+
+/// Directions in which the land around a Dawnfall is looked up.
+pub const LAND_WAYS: u64 = 32u64
+
+/// Distances at which it is, in sizes of the crater.
+pub const LAND_RINGS: u64 = 6u64
+
+/// The distances themselves.
+pub const LAND_AT: [f32; 6] = [0.8f32, 1.3f32, 1.9f32, 2.6f32, 3.3f32, 4.0f32]
+
+/// Where nothing was found.
+pub const LAND_NONE: f32 = -9999.0f32
+
+/// The heights without what does not belong to the land: a lone tree is smoothed away, and where nothing
+/// was found it goes on as it was further in. No land is steeper than a stair.
+pub fn land_from(raw: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(raw.len())
+    for k in 0u64..LAND_RINGS {
+        for i in 0u64..LAND_WAYS {
+            let inner: f32 = if k > 0u64 { out[(k - 1u64) * LAND_WAYS + i] } else { 0.0f32 }
+            let got: [f32; 3] = [inner; 3]
+            for j in 0u64..3u64 {
+                let one: f32 = raw[k * LAND_WAYS + (i + LAND_WAYS - 1u64 + j) % LAND_WAYS]
+                if one > LAND_NONE { got[j] = one }
+            }
+            let low: f32 = std.f32.min(got[0u64], std.f32.min(got[1u64], got[2u64]))
+            let high: f32 = std.f32.max(got[0u64], std.f32.max(got[1u64], got[2u64]))
+            // The middle one of three.
+            out.push(got[0u64] + got[1u64] + got[2u64] - low - high)
+        }
+    }
+    out
+}
+
+// How much higher than the middle of a Dawnfall the land is, `rad` away on the side `a`.
+priv fn land_at(c: Cast, a: f32, rad: f32, size: f32) -> f32 {
+    if c.land.len() != LAND_WAYS * LAND_RINGS {
+        return 0.0f32
+    }
+    let x: f32 = a / TAU
+    let way: f32 = (x - std.f32.floor(x)) * LAND_WAYS.to_f32()
+    let i: u64 = std.f32.floor(way).to_u64() % LAND_WAYS
+    let j: u64 = (i + 1u64) % LAND_WAYS
+    let u: f32 = way - std.f32.floor(way)
+    let r: f32 = rad / size
+    // From the middle, which is as high as itself, to the first distance, and so on.
+    let near: f32 = 0.0f32
+    let from: f32 = 0.0f32
+    for k in 0u64..LAND_RINGS {
+        let high: f32 = math.lerp(c.land[k * LAND_WAYS + i], c.land[k * LAND_WAYS + j], u)
+        if r <= LAND_AT[k] || k + 1u64 == LAND_RINGS {
+            return math.lerp(near, high, part(r, from, LAND_AT[k]))
+        }
+        near = high
+        from = LAND_AT[k]
+    }
+    near
+}
+
+priv fn on_land(c: Cast, a: f32, rad: f32, size: f32, lift: f32) -> [f64; 3] {
+    [c.to[0u64] + (rad * std.f32.cos(a)).to_f64(), c.to[1u64] + (land_at(c, a, rad, size) + lift).to_f64(), c.to[2u64] + (rad * std.f32.sin(a)).to_f64()]
+}
+
+// The plane that lies best on the land `rad` around.
+priv fn land_plane(c: Cast, rad: f32, size: f32, lift: f32) -> Plane {
+    let mean: f32 = 0.0f32
+    let x: f32 = 0.0f32
+    let z: f32 = 0.0f32
+    for i in 0u32..8u32 {
+        let a: f32 = TAU * i.to_f32() / 8.0f32
+        let h: f32 = land_at(c, a, rad, size)
+        mean += h / 8.0f32
+        x += h * std.f32.cos(a) / 4.0f32
+        z += h * std.f32.sin(a) / 4.0f32
+    }
+    Plane.facing([c.to[0u64], c.to[1u64] + (mean + lift).to_f64(), c.to[2u64]], [-x / rad, 1.0f32, -z / rad])
+}
+
+// How much higher than its middle the rim of the crater is on the side `a`.
+priv fn hill_at(c: Cast, a: f32) -> f32 {
+    let best: f32 = -2.0f32
+    let up: f32 = 0.0f32
+    for one in c.ground {
+        let (at, _) = one
+        let d: [f32; 3] = between(c.to, at)
+        let long: f32 = std.f32.max(std.f32.sqrt(d[0u64] * d[0u64] + d[2u64] * d[2u64]), 0.01f32)
+        let near: f32 = (d[0u64] * std.f32.cos(a) + d[2u64] * std.f32.sin(a)) / long
+        if near > best {
+            best = near
+            up = d[1u64]
+        }
+    }
+    up
+}
+
+// The highest land around a place `rad` away on the side `a`, over the middle of a Dawnfall.
+priv fn hill_near(c: Cast, a: f32, rad: f32, size: f32) -> f32 {
+    let top: f32 = 0.0f32
+    for i in 0u32..5u32 {
+        let side: f32 = a + 0.35f32 * (i.to_f32() - 2.0f32)
+        for k in 0u32..3u32 { top = std.f32.max(top, land_at(c, side, rad * (0.6f32 + 0.4f32 * k.to_f32()), size)) }
+    }
+    top
+}
+
+// Seconds in which the light of the sun that falls goes over into that of its blow.
+priv const DAWN_JOINS: f32 = 0.5f32
+
+priv fn paint_dawn(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Dawn)
+    let s: u32 = c.stage
+    let t: f32 = c.t
+    let high: f32 = dawn_high(s)
+    let size: f32 = dawn_size(s)
+    let sun: f32 = pick(s, [1.6f32, 2.6f32, 4.4f32, 8.0f32])
+    let top: [f64; 3] = [c.to[0u64], c.to[1u64] + high.to_f64(), c.to[2u64]]
+    if t < DAWN_LANDS {
+        // The seal lights the land under it from the first moment: that is the warning.
+        out.push(lamp([top[0u64], top[1u64] - 0.5, top[2u64]], r.main, 0.9f32 * high * high * part(t, 0.0f32, 0.7f32), high * 1.6f32, 0.0f32))
+        // Light runs to it from all sides, then it falls.
+        let swell: f32 = ease_back(part(t, 0.5f32, 1.8f32))
+        let fall: f32 = ease_in(part(t, 1.75f32, DAWN_LANDS))
+        let at: [f64; 3] = [top[0u64], top[1u64] - (high * fall).to_f64(), top[2u64]]
+        if swell > 0.0f32 {
+            let body: marrow.Light = ball(at, sun * swell, mix(r.main, r.hot, 0.25f32 + 0.35f32 * fall), 2.6f32 + 2.0f32 * fall)
+            let away: f32 = high * (1.0f32 - fall) + sun
+            body.power = 2.4f32 * (away * away + 0.25f32 * high * high) * swell
+            body.reach = away + 34.0f32
+            body.haze = 0.012f32
+            body.soft = sun
+            out.push(body)
+        }
+        return
+    }
+
+    // It lands. The sun sinks into the ground while the land around it is lit like at dawn, so that its light goes over into
+    // that of the blow without a dark moment, and a ring of light runs out over the land with the dust. All of it cools over
+    // some seconds, the crater last.
+    let b: f32 = t - DAWN_LANDS
+    let slow: f32 = pick(s, [1.0f32, 0.85f32, 0.65f32, 0.42f32])
+    let q: f32 = b * slow
+    let burst: f32 = std.f32.exp(-std.f32.max(q - 0.06f32, 0.0f32) * 2.6f32)
+    let mid: [f64; 3] = [c.to[0u64], c.to[1u64] + (size * (0.15f32 + 0.35f32 * ease_out(q))).to_f64(), c.to[2u64]]
+    // For who wants fewer flashes the day comes up slowly.
+    let rise: f32 = part(b, 0.0f32, if c.calm { 2.0f32 } else { DAWN_JOINS })
+    burst = if c.calm { 0.6f32 * rise * std.f32.exp(-std.f32.max(q - 0.6f32, 0.0f32) * 1.6f32) } else { burst * rise }
+    let sink: f32 = part(b, 0.0f32, if c.calm { 1.1f32 } else { DAWN_JOINS })
+    if sink < 1.0f32 {
+        // The light of the seal goes with it.
+        if !c.calm { out.push(lamp([top[0u64], top[1u64] - 0.5, top[2u64]], r.main, 0.9f32 * high * high * (1.0f32 - sink), high * 1.6f32, 0.0f32)) }
+        let body: marrow.Light = ball([c.to[0u64], c.to[1u64] - (sun * sink).to_f64(), c.to[2u64]], sun, mix(r.main, r.hot, 0.85f32 * (1.0f32 - sink)), 1.8f32 * (1.0f32 - sink))
+        body.power = 2.4f32 * (sun * sun + 0.25f32 * high * high) * (1.0f32 - sink)
+        body.reach = sun + 34.0f32
+        body.haze = 0.012f32
+        body.soft = sun
+        out.push(body)
+    }
+    let after: u64 = out.len()
+    // The afterglow on the ground around it, from gold to red.
+    let dusk: f32 = (if c.calm { 0.6f32 * rise } else { rise }) * std.f32.exp(-std.f32.max(b - 0.4f32, 0.0f32) * 0.75f32) * (1.0f32 - part(b, 2.4f32, 4.2f32))
+    if dusk > 0.0f32 {
+        let tone: [f32; 3] = cool(r, 0.30f32 + 0.62f32 * part(b, 0.1f32, 3.2f32))
+        let strong: f32 = 1.2f32 * high * high * dusk
+        // As far as the pillar shines. Neither the sky nor the land far away takes part: a night stays a night.
+        let far: f32 = 12.0f32 + 2.2f32 * size
+        // Two lamps on opposite sides light the land.
+        for i in 0u32..2u32 {
+            let a: f32 = TAU * (i.to_f32() / 2.0f32 + chance(c.seed, 1300u32))
+            let wide: f32 = 6.0f32 + 1.6f32 * size
+            // On a slope it has to hang higher, or it would burn a white spot into the hill.
+            let hill: f32 = std.f32.max(hill_at(c, a) * wide / size, hill_near(c, a, wide, size))
+            let up: f32 = std.f32.max(high * (0.6f32 + 0.2f32 * i.to_f32()), hill + 0.6f32 * high)
+            let at: [f64; 3] = [c.to[0u64] + (wide * std.f32.cos(a)).to_f64(), c.to[1u64] + up.to_f64(), c.to[2u64] + (wide * std.f32.sin(a)).to_f64()]
+            out.push(wash(at, tone, 1.2f32 * strong, far, 0.0f32, 6.0f32 + 0.5f32 * size))
+        }
+    }
+    if q < 1.8f32 {
+        let blaze: marrow.Light = lamp(mid, mix(r.main, r.hot, 0.5f32 * burst), 4.0f32 * size * size * burst * (1.0f32 - part(q, 1.3f32, 1.8f32)), size * 3.0f32 + 20.0f32, 0.008f32)
+        blaze.soft = size * 0.4f32
+        out.push(blaze)
+    }
+
+    // With the dust goes a light that lies like the land does, so grass and trees flare up as it goes by.
+    let own: f32 = part(q, 0.03f32, 1.15f32)
+    if own > 0.0f32 && own < 1.0f32 {
+        let rad: f32 = size * (0.4f32 + 3.6f32 * ease_out(own))
+        let tone: [f32; 3] = cool(r, 0.15f32 + 0.8f32 * own)
+        out.push(ring_pool(land_plane(c, rad, size, 0.5f32), rad, tone, 9.0f32 * size * (1.0f32 - own) * (1.0f32 - own) * rise, 7.0f32 + 0.7f32 * size, 0.5f32))
+    }
+
+    // The crater glows for a long time.
+    let old: f32 = part(b, 0.6f32, c.last - DAWN_LANDS)
+    let beat: f32 = 0.9f32 + 0.1f32 * std.f32.sin(b * 7.0f32) + 0.08f32 * std.f32.sin(b * 17.0f32)
+    let hot: f32 = part(b, 0.0f32, 0.6f32) * (1.0f32 - old) * (1.0f32 - old) * beat
+    // The ground in it is left as it is, for the engine can only strew burnt blocks at random. The light draws the order:
+    // one narrow band that glows around the bottom, and plain earth from there up to the rim.
+    let band: Plane = Plane.facing([c.to[0u64], c.to[1u64] - (0.62f32 * size).to_f64(), c.to[2u64]], [0.0f32, 1.0f32, 0.0f32])
+    out.push(ring_pool(band, 0.72f32 * size, cool(r, 0.55f32 + 0.4f32 * old), 5.0f32 * size * hot, 0.9f32 + 0.16f32 * size, 0.3f32))
+    if c.calm {
+        for i in after..out.len() {
+            if out[i].glow > 0.0f32 { out[i].glow *= std.f32.min(rise * 1.2f32, 1.0f32) }
+        }
+    }
+}
+
+priv fn paint_noon(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Dawn)
+    let t: f32 = c.t
+    let s: f32 = c.stage.to_f32()
+    let (at, up) = noon_at(c)
+    let gone: f32 = ease_in(part(t, c.last - 0.9f32, c.last))
+    let burst: f32 = if c.calm { 0.0f32 } else { std.f32.exp(-t * 3.0f32) }
+    let sun: marrow.Light = ball(at, (0.34f32 + 0.17f32 * s) * up * (1.0f32 - gone), mix(r.main, r.hot, 0.3f32), 3.4f32)
+    sun.power = (26.0f32 * s + 120.0f32 * burst * s) * up * (1.0f32 - gone)
+    sun.reach = 18.0f32 + 9.0f32 * s
+    sun.haze = 0.03f32
+    sun.soft = 0.3f32
+    out.push(sun)
+}
+
+// ---------------------------------------------------------------------------
+// The other folded forms.
+// ---------------------------------------------------------------------------
+
+priv fn paint_prism(mut out: Vec<marrow.Light>, c: Cast) {
+    let env: f32 = part(c.t, 0.04f32, 0.12f32) * (1.0f32 - part(c.t, 0.6f32, 1.1f32))
+    if env <= 0.0f32 { return }
+    let at: [f64; 3] = prism_at(c)
+    out.push(lamp([at[0u64], at[1u64] + 0.3, at[2u64]], ramp(.Lance).main, 3.0f32 * env, 7.0f32, 0.03f32))
+}
+
+priv fn paint_undertow(mut out: Vec<marrow.Light>, c: Cast) {
+    // The light comes out of the drain and nowhere else.
+    let open: f32 = undertow_open(c)
+    out.push(lamp([c.foot[0u64], c.foot[1u64] + 0.55, c.foot[2u64]], ramp(.Quiet).main, 6.0f32 * open, 6.0f32, 0.0f32))
+}
+
+// One color, from the seal to the last flower.
+priv fn paint_mend(mut out: Vec<marrow.Light>, c: Cast) {
+    let r: Ramp = ramp(.Ward)
+    let t: f32 = c.t
+    let gone: f32 = part(t, c.last - 0.7f32, c.last)
+    let wide: f32 = mend_wide(c.stage)
+    let feet: [f64; 3] = feet_of(c)
+    let warm: [f32; 3] = mix(r.main, r.hot, 0.25f32)
+    // The pool on the ground.
+    let open: f32 = ease_out(part(t, 0.0f32, 0.9f32))
+    let l: marrow.Light = pool([c.foot[0u64], c.foot[1u64] + 0.35, c.foot[2u64]], wide * (0.15f32 + 0.85f32 * open), warm, 1.7f32 * (1.0f32 - gone) * part(t, 0.0f32, 0.15f32))
+    out.push(l)
+    // It goes up the body, and is brightest at the heart.
+    let rise: f32 = part(t, 0.15f32, 1.25f32)
+    out.push(lamp([feet[0u64], feet[1u64] + (0.15f32 + 1.05f32 * rise).to_f64(), feet[2u64]], warm, (0.7f32 + 0.8f32 * rise) * (1.0f32 - gone) * part(t, 0.0f32, 0.2f32), 4.5f32, 0.03f32))
+}
+
+/// Paints the moment a rune is learned or lifted: a pillar of light around the player.
+pub fn paint_fete(mut out: Vec<marrow.Light>, spell: Spell, t: f32, rank: u32, eye: [f64; 3], seed: u32) {
+    let last: f32 = 2.6f32
+    if t >= last {
+        return
+    }
+    let r: Ramp = ramp(spell)
+    let gone: f32 = part(t, 1.4f32, last)
+    let _: u32 = seed
+    let q: f32 = part(t, 0.0f32, 1.1f32)
+    if q < 1.0f32 {
+        out.push(ring_pool(Plane.facing([eye[0u64], eye[1u64] - 1.5, eye[2u64]], [0.0f32, 1.0f32, 0.0f32]), 0.8f32 + (3.0f32 + rank.to_f32()) * ease_out(q), r.main, 30.0f32 * (1.0f32 - q), 1.3f32, 0.3f32))
+    }
+    let l: marrow.Light = lamp([eye[0u64], eye[1u64] + 1.4, eye[2u64]], r.main, (10.0f32 + 5.0f32 * rank.to_f32()) * std.f32.min(t * 5.0f32, 1.0f32) * (1.0f32 - gone), 16.0f32, 0.05f32)
+    out.push(l)
+}
+
+/// A spark that flies from something that died to the caster.
+@derive(Copy)
+pub struct Soul {
+    /// Where it began.
+    pub from: [f64; 3]
+    /// Seconds since; it starts late when below zero.
+    pub t: f32
+    /// Ink in it.
+    pub ink: f32
+    /// Makes its way its own.
+    pub seed: u32
+    /// The spell that set it free.
+    pub spell: Spell
+}
+
+/// Seconds that a soul takes to the caster.
+pub const SOUL_TIME: f32 = 0.85f32
+
+/// Paints a soul on its way to `home`.
+pub fn paint_soul(mut out: Vec<marrow.Light>, s: Soul, home: [f64; 3]) {
+    let u: f32 = part(s.t, 0.0f32, SOUL_TIME)
+    if u <= 0.0f32 || u >= 1.0f32 { return }
+    // Up and out first, then home, faster and faster.
+    let q: f32 = u * u * (0.4f32 + 0.6f32 * u)
+    let bow: f32 = 4.0f32 * u * (1.0f32 - u)
+    let d: [f32; 3] = between(s.from, home)
+    let a: f32 = TAU * chance(s.seed, 1u32)
+    let at: [f64; 3] = [
+        s.from[0u64] + (d[0u64] * q + 1.3f32 * bow * std.f32.cos(a)).to_f64(),
+        s.from[1u64] + (d[1u64] * q + (0.8f32 + 0.8f32 * chance(s.seed, 2u32)) * bow).to_f64(),
+        s.from[2u64] + (d[2u64] * q + 1.3f32 * bow * std.f32.sin(a)).to_f64(),
+    ]
+    let r: Ramp = ramp(s.spell)
+    out.push(ball(at, 0.075f32, mix(r.main, r.hot, 0.4f32), 3.4f32))
+    out.push(wash(at, r.main, 0.9f32, 5.0f32, 0.05f32, 0.15f32))
+}

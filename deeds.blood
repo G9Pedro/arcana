@@ -1,0 +1,508 @@
+namespace arcana
+
+// What a spell does to the world. `begin` sets it up when it leaves its rune, and `work` does each
+// deed at its time. What it looks like is in `spells` and `skies`; both only read the `Cast`.
+
+/// Something that happens at a place and a time of a cast: a bolt, the end of a ray.
+@derive(Copy)
+pub struct Spot {
+    /// Where.
+    pub at: [f64; 3]
+    /// When, in seconds of the cast.
+    pub t: f32
+}
+
+/// Plain earth.
+pub const SOIL: [u32; 3] = [0x96704Au32, 0x866043u32, 0x5C4029u32]
+
+/// The colors of a kind of ground by the name of its block.
+pub fn soil_of(name: [u8]) -> [u32; 3] {
+    if has(name, "red_sand") { return [0xC26A26u32, 0xB1601Fu32, 0x8E4A15u32] }
+    if has(name, "sand") || has(name, "end_stone") { return [0xDFD4A6u32, 0xD2C493u32, 0xB3A270u32] }
+    if has(name, "snow") || has(name, "ice") || has(name, "quartz") || has(name, "calcite") { return [0xF2F8F9u32, 0xDCE7ECu32, 0xB4C6D2u32] }
+    if has(name, "water") { return [0xC4DCEEu32, 0x9DC0E0u32, 0x5F8CC4u32] }
+    if has(name, "nether") || has(name, "crimson") || has(name, "nylium") { return [0x7A3636u32, 0x642A2Au32, 0x431A1Au32] }
+    if has(name, "deepslate") || has(name, "basalt") || has(name, "blackstone") { return [0x66666Bu32, 0x505054u32, 0x37373Bu32] }
+    if has(name, "terracotta") { return [0xA86A4Cu32, 0x985E43u32, 0x744530u32] }
+    if has(name, "grass_block") || has(name, "dirt") || has(name, "podzol") || has(name, "mycelium") || has(name, "farmland") || has(name, "mud") || has(name, "moss") { return SOIL }
+    [0x8E8E8Eu32, 0x7A7A7Au32, 0x5E5E5Eu32]
+}
+
+// Whether a word is in the name of a block. What comes after `[` are properties: every grass block has a "snowy".
+pub fn has(name: [u8], word: str) -> bool {
+    let n: u64 = word.len()
+    let i: u64 = 0u64
+    while i + n <= name.len() {
+        let k: u64 = 0u64
+        while k < n && name[i + k] == word.byte(k) { k += 1u64 }
+        if k == n { return true }
+        if name[i] == 91u8 { return false }
+        i += 1u64
+    }
+    false
+}
+
+/// How many cracks a fire has.
+pub fn fire_cracks(stage: u32, folded: bool) -> u32 { if folded { 7u32 } else if stage < 3u32 { 3u32 } else { 5u32 } }
+
+/// A spell that has left its rune.
+pub struct Cast {
+    /// Which one.
+    pub spell: Spell
+    /// The form for a player who sneaks.
+    pub folded: bool = false
+    /// How far it was charged, `1..4`.
+    pub stage: u32 = 1u32
+    /// Its number: what the client counted, and the `id` of its acts.
+    pub id: u32 = 1u32
+    /// Seconds since it left the rune.
+    pub t: f32 = 0.0f32
+    /// How long it lives.
+    pub last: f32 = 2.0f32
+    /// The middle of the rune.
+    pub from: [f64; 3]
+    /// Where it goes.
+    pub to: [f64; 3]
+    /// The way out of the surface it goes to.
+    pub normal: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    /// Whether there is a surface.
+    pub hit: bool = false
+    /// Makes its sparks its own.
+    pub seed: u32 = 1u32
+    /// How hard it hits, around `1`.
+    pub strength: f32 = 1.0f32
+    /// The cracks of a fire: places on the ground along one after the other, and how far each is from the caster, or
+    /// below zero where there is no ground. For a Dawnfall the rim of its crater, and the number of each place along it.
+    pub ground: Vec<([f64; 3], f32)>
+    /// How high the land around a Dawnfall is, see `land_at`. Only who draws it looks, over some pictures,
+    /// and it counts for nothing until all of it is there.
+    pub land: Vec<f32> = Vec.new<f32>()
+    /// The heaps of its wave, made ahead by who draws it, see `wave_grow`.
+    pub wave: Vec<Heap> = Vec.new<Heap>()
+    /// The floor under the place where it touches the world, and how much higher the floor around it is, cell by cell
+    /// from the middle outwards. Only who draws it looks.
+    pub foot: [f64; 3] = [0.0; 3]
+    pub floor: Vec<f32> = Vec.new<f32>()
+    /// The same around a second place, for a spell that reaches or lands further away than that.
+    pub far: Option<[f64; 3]> = .None
+    pub far_floor: Vec<f32> = Vec.new<f32>()
+    /// Whether grass grows there: first the cells around the foot, then those around the second place.
+    pub green: Vec<bool> = Vec.new<bool>()
+    /// The number that a block of grass has where it was cast, or zero where there is none.
+    pub grass: u32 = 0u32
+    /// The colors of the ground that it strikes: its top, what is under it, and its darkest part. Only who draws it looks.
+    pub soil: [u32; 3] = SOIL
+    /// Bolts and the ends of rays.
+    pub spots: Vec<Spot>
+    /// The dimension it is in.
+    pub dim: i32 = 0i32
+    /// Where the caster's eye is now: a ward moves along.
+    pub caster: [f64; 3]
+    /// Where it is seen from.
+    pub look: [f64; 3] = [0.0; 3]
+    /// How far the front of its dig is, from the news.
+    pub front: f32 = 0.0f32
+    /// When its second part began (a landing, an impact, a break), or below zero.
+    pub mark: f32 = -1.0f32
+    /// How far its look steps back, `0..1`: a ward does while its caster draws.
+    pub dim_by: f32 = 0.0f32
+    /// Seconds since it was cut off (its caster died, left, or it was refused), or below zero.
+    pub cut: f32 = -1.0f32
+    /// Damage that a ward has kept off.
+    pub kept: f32 = 0.0f32
+    /// Whose it is; `0` for the player who sees it.
+    pub who: u32 = 0u32
+    /// The server says where it strikes, so nothing is guessed here.
+    pub led: bool = false
+    /// Whether the player who sees it wants fewer flashes.
+    pub calm: bool = false
+}
+
+/// Seconds in which the light of a spell that was cut off goes out.
+pub const CUT: f32 = 0.25f32
+
+/// Cuts a spell off: it does nothing more, and its light goes out. Twice is the same as once.
+pub fn cut_off(mut c: Cast) {
+    if c.cut < 0.0f32 { c.cut = 0.0f32 }
+}
+
+/// Whether `now` just went past `at`.
+pub fn passed(before: f32, now: f32, at: f32) -> bool {
+    before < at && now >= at
+}
+
+/// How many times something that comes every `gap` seconds from `from` to `to` came just now.
+priv fn beats(before: f32, now: f32, from: f32, to: f32, gap: f32) -> bool {
+    if now < from || before >= to {
+        return false
+    }
+    std.f32.floor((now - from) / gap) > std.f32.floor((before - from) / gap)
+}
+
+/// When a Quietfall closes.
+pub const QUIET_END: f32 = 3.55f32
+
+/// When a Dawnfall lands.
+pub const DAWN_LANDS: f32 = 2.5f32
+
+/// How high above its goal a Dawnfall is born.
+pub fn dawn_high(stage: u32) -> f32 {
+    pick(stage, [20.0f32, 26.0f32, 34.0f32, 46.0f32])
+}
+
+/// Radius of the crater of a Dawnfall.
+pub fn dawn_size(stage: u32) -> f32 {
+    pick(stage, [9.0f32, 15.0f32, 25.0f32, 44.0f32])
+}
+
+/// Blocks that its crater grows by in a tick, to each side.
+pub fn dawn_pace(stage: u32) -> f32 { pick(stage, [1.5f32, 1.6f32, 1.8f32, 2.2f32]) }
+
+/// Blocks each second that a fire runs over the ground.
+pub fn fire_speed(stage: u32) -> f32 {
+    20.0f32 * pick(stage, [0.8f32, 1.0f32, 1.3f32, 2.0f32])
+}
+
+/// How far a fire runs.
+pub fn fire_reach(stage: u32, folded: bool) -> f32 {
+    if folded { pick(stage, [5.0f32, 7.0f32, 11.0f32, 20.0f32]) } else { pick(stage, [10.0f32, 14.0f32, 22.0f32, 42.0f32]) }
+}
+
+/// Radius of the shell of an Inkward.
+pub fn ward_size(stage: u32) -> f32 {
+    pick(stage, [2.7f32, 2.9f32, 3.4f32, 4.6f32])
+}
+
+/// How long a cast lives.
+pub fn life(spell: Spell, folded: bool, stage: u32) -> f32 {
+    match spell {
+        .Lance => if folded { 1.4f32 } else { pick(stage, [2.4f32, 2.6f32, 3.2f32, 6.0f32]) },
+        .Quiet => if folded { 2.6f32 } else { pick(stage, [4.6f32, 4.8f32, 5.4f32, 9.0f32]) },
+        .Ward => if folded { 1.8f32 } else { pick(stage, [8.0f32, 10.0f32, 12.0f32, 15.0f32]) },
+        .Cinder => fire_reach(stage, folded) / fire_speed(stage) + pick(stage, [2.6f32, 2.8f32, 3.4f32, 5.0f32]),
+        .Sky => if folded { 1.3f32 } else { pick(stage, [1.2f32, 1.3f32, 14.0f32, 16.0f32]) },
+        .Storm => if folded { pick(stage, [5.0f32, 7.0f32, 10.0f32, 16.0f32]) } else { pick(stage, [1.3f32, 1.7f32, 2.4f32, 7.0f32]) },
+        .Dawn => if folded { 6.0f32 } else { DAWN_LANDS + pick(stage, [8.0f32, 10.0f32, 14.0f32, 24.0f32]) },
+    }
+}
+
+priv fn times(d: [f32; 3], s: f32) -> [f32; 3] {
+    [d[0u64] * s, d[1u64] * s, d[2u64] * s]
+}
+
+priv fn act(a: marrow.Act) needs { Hand } {
+    Hand.act(a)
+}
+
+priv fn shake(stage: u32, deg: [f32; 4], kick: [f32; 4]) needs { Hand } {
+    Hand.shake(pick(stage, deg), pick(stage, kick))
+}
+
+// Shaking that gets weaker with the way to it.
+priv fn quake(c: Cast, at: [f64; 3], deg: f32, size: f32) needs { Hand } {
+    let d: [f32; 3] = between(c.caster, at)
+    let near: f32 = 1.0f32 / (1.0f32 + std.f32.sqrt(dot(d, d)) / (size * 3.0f32))
+    Hand.shake(deg * near, 0.0f32)
+}
+
+/// Does what a cast does the moment it leaves its rune. `dir` is where the eye looks.
+pub fn begin(c: Cast, dir: [f32; 3]) needs { Hand } {
+    let s: u32 = c.stage
+    let flat: [f32; 3] = unit([dir[0u64], 0.0f32, dir[2u64]])
+    let feet: [f64; 3] = [c.caster[0u64], c.caster[1u64] - 1.1, c.caster[2u64]]
+    match c.spell {
+        .Lance => {
+            if c.folded {
+                let reach: f32 = pick(s, [8.0f32, 10.0f32, 13.0f32, 18.0f32])
+                act(marrow.Act.strike(marrow.Strike {
+                    id: c.id, shape: if s >= 4u32 { .Ball } else { .Cone }, at: c.caster, to: times(dir, reach)
+                    radius: if s >= 4u32 { reach } else { 0.62f32 }
+                    hurt: c.strength * pick(s, [6.0f32, 11.0f32, 20.0f32, 46.0f32]), push: pick(s, [13.0f32, 17.0f32, 22.0f32, 34.0f32]), lift: 4.0f32
+                }))
+                shake(s, [0.5f32, 0.8f32, 1.6f32, 4.0f32], [1.6f32, 2.4f32, 3.6f32, 6.0f32])
+                act(marrow.Act.nudge(times(dir, -pick(s, [2.0f32, 3.5f32, 6.0f32, 0.0f32])), 1.0f32, true))
+                return
+            }
+            let way: [f32; 3] = between(c.from, c.to)
+            act(marrow.Act.strike(marrow.Strike {
+                id: c.id, shape: .Beam, at: c.from, to: way, radius: pick(s, [0.6f32, 0.9f32, 1.7f32, 5.0f32])
+                hurt: c.strength * pick(s, [7.0f32, 14.0f32, 26.0f32, 64.0f32]), push: pick(s, [6.0f32, 9.0f32, 14.0f32, 30.0f32])
+                pace: if s >= 4u32 { 9.0f32 } else { 0.0f32 }, burn: if s >= 3u32 { 4.0f32 } else { 0.0f32 }
+            }))
+            if s == 2u32 && c.hit {
+                act(marrow.Act.dig(marrow.Dig { shape: .Beam, at: along(c.to, dir, -0.2f32), to: times(dir, 5.0f32), radius: 0.4f32, force: 8.0f32, pace: 5.0f32, rough: 0.0f32, flags: marrow.DIG_DROPS }))
+            } else if s == 3u32 && c.hit {
+                act(marrow.Act.dig(marrow.Dig { shape: .Beam, at: along(c.to, dir, -0.5f32), to: times(dir, 22.0f32), radius: 1.7f32, force: 12.0f32, pace: 5.0f32, rough: 0.0f32, thrown: 6u32, flags: marrow.DIG_DROPS }))
+            } else if s >= 4u32 {
+                act(marrow.Act.dig(marrow.Dig { id: c.id, shape: .Beam, at: along(c.from, dir, 5.0f32), to: times(dir, 118.0f32), radius: 4.6f32, force: 60.0f32, pace: 7.0f32, rough: 0.0f32, thrown: 24u32, crust: .Glass, flags: marrow.DIG_ORES }))
+            }
+            shake(s, [0.35f32, 0.8f32, 2.0f32, 6.0f32], [1.2f32, 2.4f32, 4.5f32, 10.0f32])
+            if s >= 2u32 {
+                act(marrow.Act.nudge(times(dir, -pick(s, [0.0f32, 2.0f32, 4.0f32, 9.0f32])), 1.0f32, s >= 3u32))
+            }
+        }
+        .Sky => {
+            if c.folded {
+                act(marrow.Act.blink(c.id, [c.to[0u64], c.to[1u64] - 1.6, c.to[2u64]]))
+                shake(s, [0.4f32, 0.6f32, 0.9f32, 1.4f32], [-1.5f32; 4])
+                return
+            }
+            let fast: f32 = pick(s, [17.0f32, 24.0f32, 34.0f32, 52.0f32])
+            act(marrow.Act.nudge([dir[0u64] * fast, dir[1u64] * fast * 0.75f32 + 6.0f32, dir[2u64] * fast], 0.15f32, true))
+            act(marrow.Act.strike(marrow.Strike { id: c.id, at: feet, radius: 2.5f32 + s.to_f32(), hurt: 2.0f32 * c.strength * s.to_f32(), push: 9.0f32 + 3.0f32 * s.to_f32(), lift: 5.0f32 }))
+            shake(s, [0.5f32, 0.9f32, 1.6f32, 3.0f32], [-1.5f32, -2.5f32, -4.0f32, -7.0f32])
+        }
+        .Cinder => {
+            let reach: f32 = fire_reach(s, c.folded)
+            let wide: f32 = if c.folded { 3.2f32 } else { pick(s, [0.56f32, 0.58f32, 0.62f32, 0.72f32]) }
+            let pace: f32 = fire_speed(s) / 20.0f32
+            act(marrow.Act.strike(marrow.Strike {
+                id: c.id, shape: .Cone, at: feet, to: times(flat, reach), radius: wide, pace
+                hurt: c.strength * pick(s, [5.0f32, 9.0f32, 17.0f32, 42.0f32]), push: pick(s, [5.0f32, 7.0f32, 10.0f32, 18.0f32]), lift: pick(s, [2.0f32, 3.0f32, 5.0f32, 9.0f32])
+                burn: pick(s, [4.0f32, 6.0f32, 8.0f32, 14.0f32])
+            }))
+            // It digs nothing: a dig of this shape takes every plant, torch, fence and pane of glass in it, and drops none.
+            shake(s, [0.4f32, 0.8f32, 1.6f32, 3.4f32], [0.8f32, 1.4f32, 2.4f32, 4.0f32])
+        }
+        .Ward => {
+            if c.folded {
+                act(marrow.Act.strike(marrow.Strike { id: c.id, at: c.caster, radius: pick(s, [4.0f32, 5.0f32, 7.0f32, 12.0f32]), heal: c.strength * pick(s, [4.0f32, 8.0f32, 13.0f32, 24.0f32]), flags: marrow.STRIKE_SELF }))
+                return
+            }
+            act(marrow.Act.guard(c.strength * pick(s, [8.0f32, 16.0f32, 32.0f32, 70.0f32]), life(.Ward, false, s) - 0.5f32))
+            act(marrow.Act.strike(marrow.Strike { id: c.id, at: c.caster, radius: ward_size(s) + 1.5f32, hurt: s.to_f32() * 1.5f32, push: pick(s, [12.0f32, 15.0f32, 19.0f32, 30.0f32]), lift: 4.0f32, flags: marrow.STRIKE_FOES }))
+            shake(s, [0.3f32, 0.4f32, 0.7f32, 1.6f32], [0.0f32; 4])
+        }
+        .Quiet => shake(s, [0.2f32, 0.3f32, 0.5f32, 1.0f32], [1.0f32, 1.4f32, 2.0f32, 3.0f32]),
+        .Storm => shake(s, [0.3f32, 0.4f32, 0.6f32, 1.2f32], [0.6f32, 0.8f32, 1.2f32, 2.0f32]),
+        .Dawn => {
+            if c.folded {
+                act(marrow.Act.strike(marrow.Strike { id: c.id, at: c.caster, radius: pick(s, [16.0f32, 24.0f32, 36.0f32, 60.0f32]), pace: 3.0f32, hurt: c.strength * pick(s, [8.0f32, 16.0f32, 30.0f32, 80.0f32]), burn: 8.0f32, flags: marrow.STRIKE_FOES }))
+                act(marrow.Act.strike(marrow.Strike { at: c.caster, radius: 6.0f32, heal: 10.0f32, flags: marrow.STRIKE_SELF }))
+            }
+            shake(s, [0.8f32, 1.2f32, 1.8f32, 2.6f32], [2.0f32, 3.0f32, 4.0f32, 6.0f32])
+        }
+    }
+}
+
+// The foe that a bolt should go to: near `at`, and not one that `c` has struck in the last moment.
+priv fn victim(c: Cast, feel: Feel, at: [f64; 3], within: f32) -> Option<[f64; 3]> {
+    let best: Option<[f64; 3]> = .None
+    let least: f32 = within * within
+    for foe in feel.foes {
+        let d: [f32; 3] = between(at, foe)
+        let d2: f32 = dot(d, d)
+        for q in c.spots {
+            let e: [f32; 3] = between(q.at, foe)
+            if c.t - q.t < 0.8f32 && dot(e, e) < 4.0f32 {
+                d2 += 60.0f32
+            }
+        }
+        if d2 < least {
+            least = d2
+            best = .Some(foe)
+        }
+    }
+    best
+}
+
+/// Does what is due between `before` and now (`c.t`).
+pub fn work(mut c: Cast, before: f32, feel: Feel) needs { marrow.WorldRead, Hand } {
+    let s: u32 = c.stage
+    let now: f32 = c.t
+    match c.spell {
+        .Quiet => work_quiet(mut c, before),
+        .Ward => {
+            if !c.folded {
+                let last: f32 = c.last - 0.9f32
+                if passed(before, now, last) && s >= 3u32 && c.kept > 0.0f32 {
+                    act(marrow.Act.strike(marrow.Strike { id: c.id, at: c.caster, radius: 6.0f32 + 3.0f32 * s.to_f32(), pace: 2.0f32, hurt: c.kept * 0.8f32 + 6.0f32, push: 16.0f32, lift: 5.0f32, flags: marrow.STRIKE_FOES }))
+                    Hand.shake(1.6f32, 0.0f32)
+                }
+                if beats(before, now, 0.6f32, last, 0.5f32) {
+                    act(marrow.Act.strike(marrow.Strike { at: c.caster, radius: ward_size(s), push: 7.0f32, lift: 2.0f32, flags: marrow.STRIKE_FOES }))
+                }
+            }
+        }
+        .Sky => work_sky(mut c, before, feel),
+        .Storm => work_storm(mut c, before, feel),
+        .Dawn => {
+            // What breaks is seen three ticks later, so it breaks a little before the blow.
+            if !c.folded && passed(before, now, DAWN_LANDS - 0.15f32) {
+                act(marrow.Act.dig(marrow.Dig { id: c.id, at: c.to, radius: dawn_size(s), force: 100.0f32, pace: dawn_pace(s), rough: 0.0f32, thrown: pick(s, [8.0f32, 12.0f32, 18.0f32, 30.0f32]).to_u32(), crust: .Bare, flags: marrow.DIG_ORES | marrow.DIG_SPARE }))
+            }
+            if !c.folded && passed(before, now, DAWN_LANDS) {
+                let r: f32 = dawn_size(s)
+                c.mark = now
+                act(marrow.Act.strike(marrow.Strike { id: c.id, at: c.to, radius: r * 1.7f32, pace: 2.5f32, hurt: c.strength * pick(s, [34.0f32, 60.0f32, 110.0f32, 320.0f32]), push: 26.0f32, lift: 14.0f32, burn: 10.0f32 }))
+                quake(c, c.to, 2.0f32, r)
+            }
+            if !c.folded && c.mark > 0.0f32 {
+                // As fast as the dig goes.
+                c.front = std.f32.min(dawn_size(s), 20.0f32 * dawn_pace(s) * (now - c.mark))
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How far from the caster an Undertow puts down what it brings. The game picks up from about two blocks, and between two
+/// ticks a thing comes up to 0.7 blocks nearer.
+pub const UNDERTOW_RESTS: f32 = 4.0f32
+
+priv fn work_quiet(mut c: Cast, before: f32) needs { Hand } {
+    let s: u32 = c.stage
+    let now: f32 = c.t
+    if c.folded {
+        if beats(before, now, 0.0f32, 2.0f32, 0.2f32) {
+            act(marrow.Act.strike(marrow.Strike { at: [c.caster[0u64], c.caster[1u64] - 1.2, c.caster[2u64]], radius: pick(s, [12.0f32, 18.0f32, 28.0f32, 50.0f32]), push: -14.0f32, lift: 0.8f32, flags: marrow.STRIKE_ITEMS | marrow.STRIKE_LOOSE | marrow.STRIKE_SET }))
+        }
+        // What has come near is stopped and put down, in every tick and after each pull. Otherwise the game would pick all of it
+        // up at once, and it would fly past the eye of the caster as one flicker.
+        act(marrow.Act.strike(marrow.Strike { at: [c.caster[0u64], c.caster[1u64] - 1.2, c.caster[2u64]], radius: UNDERTOW_RESTS, push: 0.02f32, lift: -5.0f32, flags: marrow.STRIKE_ITEMS | marrow.STRIKE_LOOSE | marrow.STRIKE_SET }))
+        return
+    }
+    let home: [f64; 3] = quiet_home(c)
+    let pull: f32 = pick(s, [6.0f32, 8.0f32, 11.0f32, 22.0f32])
+    if beats(before, now, 0.4f32, QUIET_END, 0.2f32) {
+        // It pulls harder the longer it is open.
+        let grip: f32 = 0.6f32 + 0.8f32 * now / QUIET_END
+        act(marrow.Act.strike(marrow.Strike { at: home, radius: pull, push: -grip * pick(s, [3.0f32, 3.5f32, 4.5f32, 7.0f32]), lift: 0.7f32, hold: 0.4f32, flags: marrow.STRIKE_ITEMS }))
+    }
+    if s >= 4u32 {
+        // The ground goes piece by piece before all of it goes. No block flies off: what comes out is drawn, and keeps clear
+        // of the eye.
+        for i in 0u32..3u32 {
+            if passed(before, now, 1.1f32 + 0.75f32 * i.to_f32()) {
+                act(marrow.Act.dig(marrow.Dig { at: home, radius: 4.0f32 + 3.0f32 * i.to_f32(), force: 30.0f32, pace: 1.0f32, rough: 0.0f32, flags: marrow.DIG_ORES | marrow.DIG_SPARE }))
+                Hand.shake(1.0f32 + 0.6f32 * i.to_f32(), 0.0f32)
+            }
+        }
+    }
+    if passed(before, now, QUIET_END + 0.07f32) {
+        c.mark = now
+        act(marrow.Act.strike(marrow.Strike { id: c.id, at: home, radius: pull * 0.8f32, pace: 3.0f32, hurt: c.strength * pick(s, [10.0f32, 19.0f32, 36.0f32, 100.0f32]), push: pick(s, [11.0f32, 15.0f32, 19.0f32, 32.0f32]), lift: 5.0f32 }))
+        if s >= 2u32 {
+            act(marrow.Act.dig(marrow.Dig { id: c.id, at: home, radius: pick(s, [0.0f32, 2.4f32, 6.0f32, 19.0f32]), force: 80.0f32, pace: 2.4f32, rough: 0.0f32, crust: .Bare, flags: marrow.DIG_ORES | marrow.DIG_SPARE }))
+        }
+        quake(c, home, pick(s, [1.2f32, 2.2f32, 4.5f32, 10.0f32]), pull)
+    }
+}
+
+/// Where a Quietfall hangs.
+pub fn quiet_home(c: Cast) -> [f64; 3] {
+    along(c.to, c.normal, pick(c.stage, [1.35f32, 1.6f32, 2.0f32, 2.6f32]))
+}
+
+priv fn work_sky(mut c: Cast, before: f32, feel: Feel) needs { Hand } {
+    let s: u32 = c.stage
+    if c.folded || c.led {
+        return
+    }
+    // The way it flew stays in the air for a moment.
+    let n: u64 = c.spots.len()
+    if c.mark < 0.0f32 && n < 90u64 && (n == 0u64 || c.t - c.spots[n - 1u64].t > 0.05f32) && (s >= 3u32 || c.t < 0.7f32) {
+        c.spots.push(Spot { at: [c.caster[0u64], c.caster[1u64] - 0.9, c.caster[2u64]], t: c.t })
+    }
+    if s < 3u32 || c.mark >= 0.0f32 || c.t < 0.35f32 {
+        return
+    }
+    if feel.ground || feel.water {
+        // A comet lands.
+        let feet: [f64; 3] = [c.caster[0u64], c.caster[1u64] - 1.6, c.caster[2u64]]
+        land(mut c, feet)
+        act(marrow.Act.strike(marrow.Strike { id: c.id, at: feet, radius: pick(s, [0.0f32, 0.0f32, 7.0f32, 16.0f32]), pace: 1.6f32, hurt: c.strength * pick(s, [0.0f32, 0.0f32, 18.0f32, 55.0f32]), push: 14.0f32, lift: 10.0f32 }))
+        act(marrow.Act.dig(marrow.Dig { id: c.id, at: [feet[0u64], feet[1u64] + 1.0, feet[2u64]], radius: pick(s, [0.0f32, 0.0f32, 3.2f32, 9.0f32]), force: 30.0f32, pace: 1.6f32, rough: 0.0f32, flags: marrow.DIG_ORES }))
+        Hand.shake(pick(s, [0.0f32, 0.0f32, 4.0f32, 9.0f32]), -6.0f32)
+        say_big(c, feet)
+    }
+}
+
+// A comet comes down.
+priv fn land(mut c: Cast, feet: [f64; 3]) {
+    c.mark = c.t
+    c.last = c.t + 2.2f32
+    c.to = feet
+    c.hit = true
+}
+
+priv fn say_big(c: Cast, at: [f64; 3]) needs { Hand } {
+    let deep: f32 = pick(c.stage, [1.0f32, 0.9f32, 0.75f32, 0.55f32])
+    let loud: f32 = pick(c.stage, [0.7f32, 1.0f32, 2.0f32, 5.0f32])
+    say("minecraft:entity.generic.explode", at, c.dim, loud, deep)
+    if c.stage >= 3u32 {
+        say("minecraft:entity.warden.sonic_boom", at, c.dim, loud * 0.6f32, deep * 0.8f32)
+        say("minecraft:item.mace.smash_ground_heavy", at, c.dim, loud, deep)
+    }
+}
+
+/// Bolts of a Stormcall and the time between them.
+pub fn storm_beat(stage: u32) -> (u32, f32) {
+    match stage {
+        1u32 => (1u32, 0.12f32),
+        2u32 => (3u32, 0.16f32),
+        3u32 => (7u32, 0.15f32),
+        _ => (34u32, 0.16f32),
+    }
+}
+
+// How far from its middle a Stormcall looks for foes.
+priv fn storm_wide(stage: u32, folded: bool) -> f32 {
+    if folded { pick(stage, [6.0f32, 8.0f32, 11.0f32, 18.0f32]) } else { pick(stage, [3.5f32, 7.0f32, 11.0f32, 26.0f32]) }
+}
+
+/// The place around which a Stormcall looks for foes, and how far, or nothing for other spells.
+pub fn storm_place(c: Cast) -> Option<([f64; 3], f32)> {
+    if c.spell == .Storm { .Some((if c.folded { c.caster } else { c.to }, storm_wide(c.stage, c.folded))) } else { .None }
+}
+
+priv fn work_storm(mut c: Cast, before: f32, feel: Feel) needs { marrow.WorldRead, Hand } {
+    let s: u32 = c.stage
+    let now: f32 = c.t
+    if c.led {
+        return
+    }
+    if c.folded {
+        // Sparks jump from the caster to whoever comes near.
+        if beats(before, now, 0.15f32, c.last - 0.3f32, pick(s, [0.6f32, 0.5f32, 0.35f32, 0.2f32])) {
+            let near: f32 = storm_wide(s, true)
+            if victim(c, feel, c.caster, near) is .Some(at) {
+                let mid: [f64; 3] = [at[0u64], at[1u64] + 0.9, at[2u64]]
+                c.spots.push(Spot { at: mid, t: now })
+                act(marrow.Act.strike(marrow.Strike { id: c.id, at: mid, radius: 1.4f32, hurt: c.strength * pick(s, [4.0f32, 6.0f32, 8.0f32, 13.0f32]), hold: 0.5f32, flags: marrow.STRIKE_FOES | marrow.STRIKE_FAST }))
+                say("minecraft:block.amethyst_cluster.hit", mid, c.dim, 0.8f32, 1.9f32)
+                say("minecraft:entity.firework_rocket.twinkle", mid, c.dim, 0.25f32, 2.0f32)
+            }
+        }
+        return
+    }
+    let (count, gap) = storm_beat(s)
+    if c.spots.len() < count.to_u64() && now >= 0.12f32 + gap * c.spots.len().to_f32() {
+        let i: u32 = c.spots.len().to_u32()
+        let wide: f32 = storm_wide(s, false)
+        let at: [f64; 3] = c.to
+        if victim(c, feel, c.to, wide) is .Some(foe) {
+            at = foe
+        } else if i > 0u32 {
+            let a: f32 = TAU * chance(c.seed, i * 2u32)
+            let r: f32 = wide * std.f32.sqrt(chance(c.seed, i * 2u32 + 1u32))
+            let over: [f64; 3] = [c.to[0u64] + (r * std.f32.cos(a)).to_f64(), c.to[1u64] + 12.0, c.to[2u64] + (r * std.f32.sin(a)).to_f64()]
+            at = [over[0u64], c.to[1u64], over[2u64]]
+            if marrow.WorldRead.raycast(c.dim, point(over), marrow.Vec3d { x: 0.0, y: -1.0, z: 0.0 }, 30.0f32) is .Some(h) {
+                at = [h.hit_pos.x, h.hit_pos.y, h.hit_pos.z]
+            }
+        }
+        c.spots.push(Spot { at, t: now })
+        act(marrow.Act.strike(marrow.Strike { id: c.id, at: [at[0u64], at[1u64] + 0.8, at[2u64]], radius: pick(s, [2.6f32, 2.8f32, 3.2f32, 4.5f32]), hurt: c.strength * pick(s, [9.0f32, 11.0f32, 15.0f32, 26.0f32]), push: 5.0f32, lift: 6.0f32, hold: 1.0f32, burn: 2.0f32, flags: marrow.STRIKE_FAST }))
+        if s >= 4u32 && i % 3u32 == 0u32 {
+            act(marrow.Act.dig(marrow.Dig { at, radius: 2.6f32, force: 20.0f32, pace: 2.0f32, rough: 0.0f32, thrown: 3u32, crust: .Bare, flags: marrow.DIG_ORES | marrow.DIG_SPARE }))
+        }
+        if i % 2u32 == 0u32 {
+            // A bolt of the game itself would light up the whole sky up to three times. Only its thunder is kept.
+            say("minecraft:entity.lightning_bolt.thunder", at, c.dim, 2.0f32 + s.to_f32(), 0.8f32 + 0.2f32 * chance(c.seed, i + 90u32))
+        }
+        // No bolt shakes the camera: they come so fast that the shakes would add up, and then all that is seen flickers.
+        say("minecraft:entity.lightning_bolt.impact", at, c.dim, 1.6f32, 0.8f32 + 0.4f32 * chance(c.seed, i))
+        say("minecraft:item.trident.thunder", at, c.dim, 1.0f32, 1.1f32 + 0.3f32 * chance(c.seed, i + 50u32))
+    }
+}

@@ -1,0 +1,189 @@
+namespace arcana
+
+// Colors, timing curves, and the plane that a rune is drawn on.
+
+/// One turn in radians.
+pub const TAU: f32 = 6.2831855f32
+
+/// The three colors of a spell, from the hot middle to the cold end. Linear, for light.
+@derive(Copy)
+pub struct Ramp {
+    /// Fresh and hot.
+    pub hot: [f32; 3]
+    /// What the spell is known by.
+    pub main: [f32; 3]
+    /// Cooling down.
+    pub deep: [f32; 3]
+}
+
+/// Linear color of an sRGB `0xRRGGBB`.
+pub fn color(rgb: u32) -> [f32; 3] {
+    [
+        math.srgb_to_linear(((rgb >> 16u32) & 255u32).to_f32() / 255.0f32),
+        math.srgb_to_linear(((rgb >> 8u32) & 255u32).to_f32() / 255.0f32),
+        math.srgb_to_linear((rgb & 255u32).to_f32() / 255.0f32),
+    ]
+}
+
+/// The color between `a` and `b`.
+pub fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [math.lerp(a[0u64], b[0u64], t), math.lerp(a[1u64], b[1u64], t), math.lerp(a[2u64], b[2u64], t)]
+}
+
+/// `ramp` at `t`: `0` is hot, `1` is cold.
+pub fn cool(ramp: Ramp, t: f32) -> [f32; 3] {
+    let x: f32 = math.clamp01(t) * 2.0f32
+    if x < 1.0f32 { mix(ramp.hot, ramp.main, x) } else { mix(ramp.main, ramp.deep, x - 1.0f32) }
+}
+
+/// How far `t` is from `from` to `to`, held between `0` and `1`.
+pub fn part(t: f32, from: f32, to: f32) -> f32 {
+    math.clamp01((t - from) / (to - from))
+}
+
+/// Starts fast and settles.
+pub fn ease_out(t: f32) -> f32 {
+    let u: f32 = 1.0f32 - math.clamp01(t)
+    1.0f32 - u * u * u
+}
+
+/// Starts slow and ends fast.
+pub fn ease_in(t: f32) -> f32 {
+    let u: f32 = math.clamp01(t)
+    u * u * u
+}
+
+/// Settles after going a little too far.
+pub fn ease_back(t: f32) -> f32 {
+    let u: f32 = math.clamp01(t) - 1.0f32
+    1.0f32 + 2.7f32 * u * u * u + 1.7f32 * u * u
+}
+
+/// `t` held on the frames of an animation with `fps` pictures a second.
+pub fn step_time(t: f32, fps: f32) -> f32 {
+    std.f32.floor(t * fps) / fps
+}
+
+/// A number in `0..1` that looks random but is always the same for `a` and `b`.
+@overflow(wrap)
+pub fn chance(a: u32, b: u32) -> f32 {
+    let x: u32 = a * 0x9E37_79B1u32 + b * 0x85EB_CA77u32 + 0x27D4_EB2Fu32
+    x = (x ^ (x >> 15u32)) * 0x2C1B_3C6Du32
+    x = (x ^ (x >> 12u32)) * 0x297A_2D39u32
+    x = x ^ (x >> 15u32)
+    (x >> 8u32).to_f32() / 16777216.0f32
+}
+
+/// A flat place in the world: `right` and `up` lie in it and `normal` stands on it.
+@derive(Copy)
+pub struct Plane {
+    /// The middle.
+    pub pos: [f64; 3]
+    /// Unit length.
+    pub right: [f32; 3]
+    /// Unit length.
+    pub up: [f32; 3]
+    /// Unit length, towards the one who looks at it.
+    pub normal: [f32; 3]
+}
+
+/// `a x b`.
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+/// `a . b`.
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+/// `a` made one long.
+pub fn unit(a: [f32; 3]) -> [f32; 3] {
+    let n: f32 = std.f32.max(std.f32.sqrt(dot(a, a)), 1.0e-6f32)
+    [a[0u64] / n, a[1u64] / n, a[2u64] / n]
+}
+
+/// `p + d * s`.
+pub fn along(p: [f64; 3], d: [f32; 3], s: f32) -> [f64; 3] {
+    [
+        p[0u64] + (d[0u64] * s).to_f64(),
+        p[1u64] + (d[1u64] * s).to_f64(),
+        p[2u64] + (d[2u64] * s).to_f64(),
+    ]
+}
+
+/// From `a` to `b`.
+pub fn between(a: [f64; 3], b: [f64; 3]) -> [f32; 3] {
+    [(b[0u64] - a[0u64]).to_f32(), (b[1u64] - a[1u64]).to_f32(), (b[2u64] - a[2u64]).to_f32()]
+}
+
+/// The plane at `pos` that faces `normal`, upright where it can be.
+pub fn Plane.facing(pos: [f64; 3], normal: [f32; 3]) -> Plane {
+    let n: [f32; 3] = unit(normal)
+    let hint: [f32; 3] = if std.f32.abs(n[1u64]) > 0.99f32 { [0.0f32, 0.0f32, -1.0f32] } else { [0.0f32, 1.0f32, 0.0f32] }
+    let right: [f32; 3] = unit(cross(hint, n))
+    Plane { pos, right, up: cross(n, right), normal: n }
+}
+
+/// The plane turned by `angle` around its normal and moved `lift` along it.
+pub fn Plane.turned(p: Plane, angle: f32, lift: f32) -> Plane {
+    let c: f32 = std.f32.cos(angle)
+    let s: f32 = std.f32.sin(angle)
+    let right: [f32; 3] = [
+        p.right[0u64] * c + p.up[0u64] * s,
+        p.right[1u64] * c + p.up[1u64] * s,
+        p.right[2u64] * c + p.up[2u64] * s,
+    ]
+    Plane { pos: along(p.pos, p.normal, lift), right, up: cross(p.normal, right), normal: p.normal }
+}
+
+// `v` turned by the angle of `c` and `s` around the unit axis `a`.
+priv fn swung(v: [f32; 3], a: [f32; 3], c: f32, s: f32) -> [f32; 3] {
+    let x: [f32; 3] = cross(a, v)
+    let k: f32 = dot(a, v) * (1.0f32 - c)
+    [
+        v[0u64] * c + x[0u64] * s + a[0u64] * k,
+        v[1u64] * c + x[1u64] * s + a[1u64] * k,
+        v[2u64] * c + x[2u64] * s + a[2u64] * k,
+    ]
+}
+
+/// The plane leaning by `lean` around the line at the angle `at` in it. What is drawn on it leans
+/// too, but does not turn.
+pub fn Plane.tipped(p: Plane, lean: f32, at: f32) -> Plane {
+    let axis: [f32; 3] = Plane.turned(p, at, 0.0f32).right
+    let c: f32 = std.f32.cos(lean)
+    let s: f32 = std.f32.sin(lean)
+    Plane { pos: p.pos, right: swung(p.right, axis, c, s), up: swung(p.up, axis, c, s), normal: swung(p.normal, axis, c, s) }
+}
+
+/// Where the point `q` of the plane is in the world.
+pub fn Plane.at(p: Plane, q: [f32; 2]) -> [f64; 3] {
+    along(along(p.pos, p.right, q[0u64]), p.up, q[1u64])
+}
+
+/// Where the ray from `eye` along `dir` meets the plane, when it does.
+pub fn Plane.under(p: Plane, eye: [f64; 3], dir: [f32; 3]) -> Option<[f32; 2]> {
+    let den: f32 = dot(dir, p.normal)
+    if den > -0.05f32 {
+        return .None
+    }
+    let to: [f32; 3] = between(eye, p.pos)
+    let t: f32 = dot(to, p.normal) / den
+    if t <= 0.0f32 {
+        return .None
+    }
+    let q: [f32; 3] = [dir[0u64] * t - to[0u64], dir[1u64] * t - to[1u64], dir[2u64] * t - to[2u64]]
+    .Some([dot(q, p.right), dot(q, p.up)])
+}
+
+/// The way that a Minecraft camera looks, from its angles in degrees.
+pub fn look_dir(yaw: f32, pitch: f32) -> [f32; 3] {
+    let y: f32 = yaw * TAU / 360.0f32
+    let p: f32 = pitch * TAU / 360.0f32
+    [-std.f32.sin(y) * std.f32.cos(p), -std.f32.sin(p), std.f32.cos(y) * std.f32.cos(p)]
+}

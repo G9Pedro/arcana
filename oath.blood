@@ -1,0 +1,311 @@
+namespace arcana
+
+// Between two sides. A client that let a rune go sends an `Ask`, and the server gives a `Ruling`.
+//
+// The client has already drawn its picture by then, so nobody waits. But nothing it says is
+// believed: the server keeps the book, the ink and the clock itself, looks up where the player is,
+// and takes from the ask only what a hand can really choose. What it cannot check it limits.
+
+/// Bytes of a packed `Ask`.
+pub const ASK_BYTES: u64 = 104u64
+
+/// Bytes of a greeting: the version, and a number that is new each time a client begins.
+pub const HELLO_BYTES: u64 = 8u64
+
+/// Seconds before the same spell can be cast again. The hand is slower than this; a program is not.
+pub const REST: f32 = 0.6f32
+
+priv const ASK_VERSION: u32 = 1u32
+
+/// Furthest that a rune can hang from the eye, with a little room for a player who moves.
+pub const ARM_MAX: f32 = 9.0f32
+
+/// Furthest goal of any spell. The engine takes no act beyond this either.
+pub const GOAL_MAX: f32 = 256.0f32
+
+/// What a client asks for.
+pub struct Ask {
+    /// The greeting that it belongs to.
+    pub session: u32
+    /// Counts up with each cast, so that none is heard twice.
+    pub number: u32
+    /// The spell.
+    pub spell: Spell
+    /// Its other form.
+    pub folded: bool
+    /// The stage it was charged to, `1..4`.
+    pub stage: u32
+    /// Makes its sparks its own, so that everyone sees the same ones.
+    pub seed: u32
+    /// How unlike the perfect rune it was drawn.
+    pub miss: f32
+    /// Middle of the rune.
+    pub from: [f64; 3]
+    /// Its goal.
+    pub to: [f64; 3]
+    /// Out of the surface at the goal, one long.
+    pub normal: [f32; 3]
+    /// Where the eye looks, one long.
+    pub dir: [f32; 3]
+    /// Whether there is a surface at the goal.
+    pub hit: bool
+}
+
+/// The ask as bytes.
+pub fn Ask.pack(a: Ask) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(ASK_BYTES)
+    w.push_u32_le(ASK_VERSION)
+    w.push_u32_le(page(a.spell).to_u32())
+    w.push_u32_le((if a.folded { 1u32 } else { 0u32 }) | (if a.hit { 2u32 } else { 0u32 }))
+    w.push_u32_le(a.stage)
+    w.push_u32_le(a.seed)
+    w.push_f32_le(a.miss)
+    for i in 0u64..3u64 { w.push_f64_le(a.from[i]) }
+    for i in 0u64..3u64 { w.push_f64_le(a.to[i]) }
+    for i in 0u64..3u64 { w.push_f32_le(a.normal[i]) }
+    for i in 0u64..3u64 { w.push_f32_le(a.dir[i]) }
+    w.push_u32_le(a.session)
+    w.push_u32_le(a.number)
+    w.into_vec()
+}
+
+/// Reads an ask, or `.None` when it is cut, too long, from another version, or not made of numbers.
+pub fn Ask.unpack(raw: [u8]) -> Option<Ask> {
+    if raw.len() != ASK_BYTES || wire.get_u32_le(raw, 0u64) != ASK_VERSION {
+        return .None
+    }
+    let which: u32 = wire.get_u32_le(raw, 4u64)
+    let bits: u32 = wire.get_u32_le(raw, 8u64)
+    let stage: u32 = wire.get_u32_le(raw, 12u64)
+    if bits > 3u32 || stage < 1u32 || stage > RANKS {
+        return .None
+    }
+    let .Some(spell) = spell_of(which) else { return .None }
+    let a: Ask = Ask {
+        session: wire.get_u32_le(raw, 96u64), number: wire.get_u32_le(raw, 100u64), spell, folded: bits & 1u32 != 0u32, stage, seed: wire.get_u32_le(raw, 16u64), miss: wire.get_f32_le(raw, 20u64)
+        from: [0.0f64; 3], to: [0.0f64; 3], normal: [0.0f32; 3], dir: [0.0f32; 3], hit: bits & 2u32 != 0u32
+    }
+    let ok: bool = std.f32.is_finite(a.miss)
+    for i in 0u64..3u64 {
+        a.from[i] = wire.get_f64_le(raw, 24u64 + i * 8u64)
+        a.to[i] = wire.get_f64_le(raw, 48u64 + i * 8u64)
+        a.normal[i] = wire.get_f32_le(raw, 72u64 + i * 4u64)
+        a.dir[i] = wire.get_f32_le(raw, 84u64 + i * 4u64)
+        ok = ok && std.f64.is_finite(a.from[i]) && std.f64.is_finite(a.to[i]) && std.f32.is_finite(a.normal[i]) && std.f32.is_finite(a.dir[i])
+    }
+    if !ok {
+        return .None
+    }
+    .Some(move a)
+}
+
+/// What the server knows about the one who asks.
+pub struct Known {
+    /// Their book, as the server keeps it.
+    pub book: Book
+    /// Whether they are alive and not only watching.
+    pub alive: bool
+    /// Creative: every rune is open and costs nothing.
+    pub free: bool
+    /// Where their eye is.
+    pub eye: [f64; 3]
+    /// Seconds since the server let their last spell go.
+    pub since: f32
+    /// Seconds since it let this same spell go.
+    pub rested: f32
+    /// Good runes in a row before this one.
+    pub streak: u32
+}
+
+/// Why a spell does not happen.
+@derive(Copy, Eq)
+pub enum No {
+    /// Dead, or a spectator.
+    Dead,
+    /// The rune is not in the book.
+    Unknown,
+    /// Sooner than a hand can draw and charge it.
+    TooSoon,
+    /// Not enough ink for the first stage.
+    Dry,
+    /// The rune hangs nowhere near the player, or its goal is too far.
+    TooFar,
+}
+
+/// What the server decides.
+@derive(Copy)
+pub enum Ruling {
+    /// It happens, at this stage and this hard.
+    Yes(u32, f32),
+    /// It does not.
+    No(No),
+}
+
+/// The shortest time in which a rune can be drawn, locked and charged to `stage`. An echo of the last
+/// rune needs no drawing, so that part is only the lock. A tenth is for clocks that differ.
+pub fn soonest(stage: u32) -> f32 {
+    0.9f32 * (LOCK + CHARGE[(std.num.min<u32>(if stage > 0u32 { stage } else { 1u32 }, RANKS) - 1u32).to_u64()])
+}
+
+/// Decides about an ask. A stage that is too high for the rank or the ink is not refused but made
+/// lower: the client may be a moment behind, and a weaker spell is better than none.
+pub fn rule(k: Known, a: Ask) -> Ruling {
+    if !k.alive {
+        return .No(.Dead)
+    }
+    if !k.free && k.book.rank[page(a.spell)] == 0u32 {
+        return .No(.Unknown)
+    }
+    let arm: [f32; 3] = between(k.eye, a.from)
+    let goal: [f32; 3] = between(k.eye, a.to)
+    // Written so that a number that is too large to square is also too far.
+    if !(dot(arm, arm) <= ARM_MAX * ARM_MAX) || !(dot(goal, goal) <= GOAL_MAX * GOAL_MAX) {
+        return .No(.TooFar)
+    }
+    let stage: u32 = std.num.min<u32>(a.stage, stage_room(k.book, a.spell, k.free))
+    if stage == 0u32 {
+        return .No(.Dry)
+    }
+    if k.since < soonest(stage) || k.rested < 0.9f32 * REST {
+        return .No(.TooSoon)
+    }
+    .Yes(stage, power_of(math.clamp_f32(a.miss, 0.0f32, LOOSE), if a.miss <= TRUE_HAND { k.streak + 1u32 } else { 0u32 }))
+}
+
+/// Whether a spell comes down from above, so that its goal may lie far below where the eye looks.
+pub fn falls(spell: Spell) -> bool {
+    spell == .Storm || spell == .Dawn
+}
+
+/// The goal, brought back to where the spell can reach. What comes from above is only held sideways.
+pub fn leash(eye: [f64; 3], to: [f64; 3], reach: f32, above: bool) -> [f64; 3] {
+    let d: [f32; 3] = between(eye, to)
+    let long: f32 = std.f32.sqrt(if above { d[0u64] * d[0u64] + d[2u64] * d[2u64] } else { dot(d, d) })
+    let most: f32 = reach + 4.0f32
+    if long <= most {
+        return to
+    }
+    let k: f32 = most / long
+    [eye[0u64] + (d[0u64] * k).to_f64(), if above { to[1u64] } else { eye[1u64] + (d[1u64] * k).to_f64() }, eye[2u64] + (d[2u64] * k).to_f64()]
+}
+
+/// `v` made one long, or straight up when it has no length.
+pub fn straight(v: [f32; 3]) -> [f32; 3] {
+    let n: f32 = dot(v, v)
+    if n > 1.0e-6f32 && n < 1.0e12f32 { unit(v) } else { [0.0f32, 1.0f32, 0.0f32] }
+}
+
+priv fn an_ask() -> Ask {
+    Ask { session: 8u32, number: 5u32, spell: .Storm, folded: true, stage: 3u32, seed: 77u32, miss: 0.08f32, from: [1.0, 65.0, 2.0], to: [10.0, 60.0, -20.0], normal: [0.0f32, 1.0f32, 0.0f32], dir: [0.0f32, 0.0f32, -1.0f32], hit: true }
+}
+
+priv fn a_mage() -> Known {
+    let b: Book = Book.empty()
+    b.awake = true
+    b.ink = 100.0f32
+    b.rank[page(.Storm)] = 3u32
+    Known { book: b, alive: true, free: false, eye: [0.0, 65.0, 0.0], since: 60.0f32, rested: 60.0f32, streak: 0u32 }
+}
+
+test "an ask comes through whole, and a broken one does not come through" {
+    let raw: Vec<u8> = Ask.pack(an_ask())
+    assert raw.len() == ASK_BYTES
+    let .Some(got) = Ask.unpack(raw) else {
+        assert false
+        return
+    }
+    assert got.session == 8u32 && got.number == 5u32
+    assert got.spell == .Storm && got.folded && got.hit && got.stage == 3u32 && got.seed == 77u32
+    assert got.to[2u64] == -20.0 && got.dir[2u64] == -1.0f32 && got.miss == 0.08f32
+    assert Ask.unpack(raw.slice(0u64, ASK_BYTES - 1u64)) is .None
+    // Another version, no such spell, unknown bits, no such stage.
+    for one in [(0u64, 9u32), (4u64, 7u32), (8u64, 4u32), (12u64, 0u32), (12u64, 5u32)] {
+        let (at, value) = one
+        let bad: Vec<u8> = raw.clone()
+        wire.put_u32_le(mut bad.view_of_mut(), at, value)
+        assert Ask.unpack(bad) is .None
+    }
+    // Not a number, anywhere.
+    for at in [20u64, 72u64, 76u64, 80u64, 84u64, 88u64, 92u64] {
+        let bad: Vec<u8> = raw.clone()
+        wire.put_u32_le(mut bad.view_of_mut(), at, std.f32.NAN.to_bits())
+        assert Ask.unpack(bad) is .None
+    }
+    for at in [28u64, 36u64, 44u64, 52u64, 60u64, 68u64] {
+        let bad: Vec<u8> = raw.clone()
+        wire.put_u32_le(mut bad.view_of_mut(), at, 0x7FF8_0000u32)
+        assert Ask.unpack(bad) is .None
+    }
+}
+
+test "the server believes nothing that it can look up itself" {
+    let yes: bool = rule(a_mage(), an_ask()) is .Yes(_, _)
+    assert yes
+
+    let ghost: Known = a_mage()
+    ghost.alive = false
+    assert rule(ghost, an_ask()) is .No(.Dead)
+
+    let sun: Ask = an_ask()
+    sun.spell = .Dawn
+    assert rule(a_mage(), sun) is .No(.Unknown)
+    let maker: Known = a_mage()
+    maker.free = true
+    assert rule(maker, sun) is .Yes(3u32, _)
+
+    let dry: Known = a_mage()
+    dry.book.ink = 1.0f32
+    assert rule(dry, an_ask()) is .No(.Dry)
+
+    let far_rune: Ask = an_ask()
+    far_rune.from = [40.0, 65.0, 0.0]
+    assert rule(a_mage(), far_rune) is .No(.TooFar)
+    let far_goal: Ask = an_ask()
+    far_goal.to = [1.0e200, 65.0, 0.0]
+    assert rule(a_mage(), far_goal) is .No(.TooFar)
+}
+
+test "a stage is never higher than the rank, the ink and the clock allow" {
+    let greedy: Ask = an_ask()
+    greedy.stage = 4u32
+    assert rule(a_mage(), greedy) is .Yes(3u32, _)
+    let poor: Known = a_mage()
+    poor.book.ink = 30.0f32
+    assert rule(poor, greedy) is .Yes(2u32, _)
+    let quick: Known = a_mage()
+    quick.since = soonest(3u32) - 0.05f32
+    assert rule(quick, greedy) is .No(.TooSoon)
+    quick.since = soonest(3u32) + 0.05f32
+    assert rule(quick, greedy) is .Yes(3u32, _)
+}
+
+test "no lie about the drawing makes a spell stronger than the best true one" {
+    let best: f32 = power_of(0.0f32, 99u32)
+    for miss in [-5.0f32, 0.0f32, 0.2f32, 1.0e30f32] {
+        let a: Ask = an_ask()
+        a.miss = miss
+        let k: Known = a_mage()
+        k.streak = 1000u32
+        let strong: f32 = 99.0f32
+        if rule(k, a) is .Yes(_, p) { strong = p }
+        assert strong > 0.0f32 && strong <= best
+    }
+    // A goal that is too far comes back; one from above keeps its height.
+    let near: [f64; 3] = leash([0.0, 60.0, 0.0], [0.0, 60.0, 200.0], 40.0f32, false)
+    assert std.f64.abs(near[2u64] - 44.0) < 0.01
+    let under: [f64; 3] = leash([0.0, 160.0, 0.0], [30.0, 60.0, 0.0], 40.0f32, true)
+    assert under[0u64] == 30.0 && under[1u64] == 60.0
+    assert straight([0.0f32; 3])[1u64] == 1.0f32
+}
+
+test "no cast is heard twice, and the same spell needs its rest" {
+    let a: Ask = an_ask()
+    assert !is_stale(8u32, 4u32, a)
+    // The same number again, an older one, and one from before the client began anew.
+    assert is_stale(8u32, 5u32, a) && is_stale(8u32, 6u32, a) && is_stale(9u32, 0u32, a)
+    let k: Known = a_mage()
+    k.rested = 0.2f32
+    assert rule(k, a) is .No(.TooSoon)
+    k.rested = REST
+    assert rule(k, a) is .Yes(3u32, _)
+}

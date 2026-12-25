@@ -1,0 +1,981 @@
+namespace arcana
+
+// Measures how often a spell flashes the picture. A small picture is worked out with the same closed
+// formulas as the engine's light pass (surface, air, the shapes themselves, and the blend up to white), with the solid
+// pieces under it, on flat ground, without shadows and without the grain of the pixels. What counts as a flash is the usual rule
+// for photosensitive people: the light of a place goes up and down by a tenth of full white or more, the
+// darker side being below 0.8. More than three of them within one second over a large part is too many.
+
+// Rays across the picture. The height is 9/16 of it.
+priv const PIC_W: u32 = 32u32
+
+// One place over time: where its light last turned, which way it goes, and when and in which picture it turned.
+priv struct Spotter {
+    pub turned: f32
+    pub far_end: f32
+    pub way: i32
+    /// Whether it was a pure red since it last turned, for red flashes.
+    pub red: bool
+    pub times: Vec<f32>
+    pub up_at: u32
+    pub down_at: u32
+}
+
+// A part of the picture, and when it turned as a whole.
+priv struct Pane {
+    pub x: u32
+    pub y: u32
+    pub wide: u32
+    pub tall: u32
+    pub way: i32
+    pub times: Vec<f32>
+}
+
+priv fn luma_of(c: [f32; 3]) -> f32 { 0.2126f32 * c[0u64] + 0.7152f32 * c[1u64] + 0.0722f32 * c[2u64] }
+
+priv fn within_reach(d: f32, reach: f32) -> f32 {
+    let x: f32 = d / std.f32.max(reach, 0.001f32)
+    let y: f32 = math.clamp01(1.0f32 - x * x * x * x)
+    y * y
+}
+
+priv fn len3(a: [f32; 3]) -> f32 { std.f32.sqrt(dot(a, a)) }
+
+priv fn plus(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] { [a[0u64] + b[0u64] * s, a[1u64] + b[1u64] * s, a[2u64] + b[2u64] * s] }
+
+// The ends of what is a line, seen from the eye.
+priv fn ends(l: marrow.Light, p: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let up: [f32; 3] = cross(l.normal, l.right)
+    if l.shape is .Beam { return (p, plus(p, l.right, 1.0f32)) }
+    (plus(plus(p, l.right, l.path[0u64]), up, l.path[1u64]), plus(plus(p, l.right, l.path[2u64]), up, l.path[3u64]))
+}
+
+priv fn on_ring(l: marrow.Light, mid: [f32; 3], p: [f32; 3]) -> [f32; 3] {
+    let up: [f32; 3] = cross(l.normal, l.right)
+    let q: [f32; 3] = plus(p, mid, -1.0f32)
+    let a: f32 = std.f32.atan2(dot(q, up), dot(q, l.right) + 0.000001f32)
+    let rel: f32 = a - l.path[1u64]
+    rel = rel - TAU * std.f32.floor(rel / TAU)
+    let sweep: f32 = math.clamp_f32(l.path[2u64], 0.0f32, TAU)
+    if rel > sweep { rel = if rel - sweep < TAU - rel { sweep } else { 0.0f32 } }
+    let b: f32 = l.path[1u64] + rel
+    plus(plus(mid, l.right, l.path[0u64] * std.f32.cos(b)), up, l.path[0u64] * std.f32.sin(b))
+}
+
+// The engine lets a thick beam boil: veins run along it so fast that a place on it flickers about ten times a second,
+// and who looks along it sees its whole end do so. Films of the game showed it, so this picture has it too.
+priv fn boil(along: f32, t: f32) -> f32 {
+    let y: f32 = std.f32.floor(along * 2.0f32) * 0.14f32 - t * 9.0f32
+    let n: f32 = 0.6f32 * lump(y * 2.3f32 - 0.5f32 * t, 1u32) + 0.4f32 * lump(y * 5.9f32 + 0.85f32 * t, 2u32)
+    let v: f32 = 1.0f32 - std.f32.abs(2.0f32 * n - 1.0f32)
+    std.f32.floor(v * v * 5.0f32 + 0.5f32) / 5.0f32
+}
+
+priv fn lump(x: f32, seed: u32) -> f32 {
+    let y: f32 = x + 4096.0f32
+    let i: u32 = y.to_u32()
+    let f: f32 = y - std.f32.floor(y)
+    math.lerp(chance(seed, i), chance(seed, i + 1u32), f * f * (3.0f32 - 2.0f32 * f))
+}
+
+// The point of the light that is nearest to the ray from the eye.
+priv fn near_ray(l: marrow.Light, mid: [f32; 3], rd: [f32; 3]) -> [f32; 3] {
+    if l.shape is .Orb { return mid }
+    if l.shape is .Ring {
+        let best: [f32; 3] = mid
+        let least: f32 = 1.0e9f32
+        for s in 0u32..2u32 {
+            let sign: f32 = if s == 0u32 { 1.0f32 } else { -1.0f32 }
+            let foot: [f32; 3] = plus([rd[0u64] * dot(mid, rd), rd[1u64] * dot(mid, rd), rd[2u64] * dot(mid, rd)], mid, -1.0f32)
+            let q: [f32; 3] = on_ring(l, mid, plus(plus(mid, foot, sign), rd, s.to_f32() * 0.01f32))
+            for _ in 0u32..4u32 {
+                let t: f32 = std.f32.max(dot(q, rd), 0.0f32)
+                q = on_ring(l, mid, [rd[0u64] * t, rd[1u64] * t, rd[2u64] * t])
+            }
+            let e: f32 = dot(q, q) - dot(q, rd) * dot(q, rd)
+            if e < least {
+                least = e
+                best = q
+            }
+        }
+        return best
+    }
+    let (a, b) = ends(l, mid)
+    let d: [f32; 3] = plus(b, a, -1.0f32)
+    let dd: f32 = std.f32.max(dot(d, d), 0.00000001f32)
+    let dr: f32 = dot(d, rd)
+    let den: f32 = dd - dr * dr
+    let s: f32 = if den > 0.000001f32 * dd { (dr * dot(a, rd) - dot(a, d)) / den } else { 0.0f32 }
+    plus(a, d, math.clamp01(s))
+}
+
+priv fn long_of(l: marrow.Light, mid: [f32; 3]) -> f32 {
+    if l.shape is .Orb { return 0.0f32 }
+    if l.shape is .Ring { return l.path[0u64] * math.clamp_f32(l.path[2u64], 0.0f32, TAU) }
+    let (a, b) = ends(l, mid)
+    len3(plus(b, a, -1.0f32))
+}
+
+// Light on the ground at `p`, whose normal points up.
+priv fn thrown_at(l: marrow.Light, mid: [f32; 3], p: [f32; 3]) -> f32 {
+    let n: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let at: [f32; 3] = mid
+    let e: f32 = 0.0f32
+    if l.shape is .Orb {
+        let d: [f32; 3] = plus(mid, p, -1.0f32)
+        e = 1.0f32 / std.f32.max(dot(d, d), std.f32.max(l.width * l.width, 0.04f32))
+    } else {
+        let a: [f32; 3] = mid
+        let b: [f32; 3] = mid
+        if l.shape is .Ring {
+            let q: [f32; 3] = on_ring(l, mid, p)
+            let o: [f32; 3] = plus(q, mid, -1.0f32)
+            let r: f32 = std.f32.max(l.path[0u64], 0.0001f32)
+            let t: [f32; 3] = cross(l.normal, [o[0u64] / r, o[1u64] / r, o[2u64] / r])
+            let h: f32 = l.path[0u64] * std.f32.min(l.path[2u64] * 0.5f32, 1.57f32)
+            a = plus(q, t, -h)
+            b = plus(q, t, h)
+        } else {
+            let (from, to) = ends(l, mid)
+            a = from
+            b = to
+        }
+        let ab: [f32; 3] = plus(b, a, -1.0f32)
+        let len: f32 = std.f32.max(len3(ab), 0.001f32)
+        ab = [ab[0u64] / len, ab[1u64] / len, ab[2u64] / len]
+        let t0: f32 = dot(plus(p, a, -1.0f32), ab)
+        let foot: [f32; 3] = plus(a, ab, t0)
+        let d: f32 = std.f32.max(len3(plus(p, foot, -1.0f32)), std.f32.max(l.width, 0.12f32))
+        let th0: f32 = std.f32.atan2(-t0, d)
+        let th1: f32 = std.f32.atan2(len - t0, d)
+        e = (th1 - th0) / (d * len)
+        let m: f32 = math.clamp_f32(0.5f32 * (th0 + th1), -1.57f32, 1.57f32)
+        at = plus(foot, ab, d * std.f32.sin(m) / std.f32.max(std.f32.cos(m), 0.0001f32))
+    }
+    let dir: [f32; 3] = plus(plus(at, n, l.soft + 0.05f32), p, -1.0f32)
+    let facing: f32 = std.f32.max(dir[1u64] / std.f32.max(len3(dir), 0.000001f32), 0.0f32)
+    std.f32.min(std.f32.abs(l.power) * e * facing * within_reach(len3(plus(at, p, -1.0f32)), l.reach), 240.0f32)
+}
+
+// What one pixel that looks along `rd` gets: the light that is added, and how much of the picture behind stays.
+priv fn pixel_light(lights: [Near], eye: [f64; 3], rd: [f32; 3], floor: f64, step: f32, now: f32) -> ([f32; 3], f32) {
+    let far: f32 = if rd[1u64] < -0.001f32 { std.f32.min((floor - eye[1u64]).to_f32() / rd[1u64], 512.0f32) } else { 512.0f32 }
+    let ground: bool = far < 200.0f32
+    let p: [f32; 3] = [rd[0u64] * far, rd[1u64] * far, rd[2u64] * far]
+    let add: [f32; 3] = [0.0f32; 3]
+    let surf: [f32; 3] = [0.0f32; 3]
+    let taken: f32 = 0.0f32
+    let taken_surf: f32 = 0.0f32
+    for i in 0u64..lights.len() {
+        if lights[i].only_glows {
+            // Surely nowhere near the ray.
+            let t: f32 = dot(lights[i].m, rd)
+            if lights[i].mm - t * t > lights[i].rr && lights[i].mm > lights[i].rr { continue }
+        }
+        let l: marrow.Light = lights[i].l
+        let mid: [f32; 3] = lights[i].mid
+        if ground && l.power != 0.0f32 && l.reach > 0.0f32 {
+            let e: f32 = thrown_at(l, mid, p)
+            if l.power < 0.0f32 { taken_surf += e } else { surf = plus(surf, l.color, e) }
+        }
+        let c: [f32; 3] = near_ray(l, mid, rd)
+        let t: f32 = dot(c, rd)
+        let off: f32 = std.f32.sqrt(std.f32.max(dot(c, c) - t * t, 0.0f32))
+        if l.haze > 0.0f32 && l.power != 0.0f32 && l.reach > 0.0f32 {
+            let s: f32 = std.f32.max(off, l.width + 0.5f32 * l.soft + 0.03f32)
+            let line: f32 = std.f32.max(1.0f32 + long_of(l, mid) / (2.0f32 * s), 1.0f32)
+            let e: f32 = std.f32.min(std.f32.abs(l.power) * l.haze * (std.f32.atan2(far - t, s) - std.f32.atan2(-t, s)) / (2.0f32 * TAU * s * line) * within_reach(off, l.reach), 240.0f32)
+            if l.power < 0.0f32 { taken += e } else { add = plus(add, l.color, e) }
+        }
+        if l.width <= 0.0f32 || l.glow == 0.0f32 { continue }
+        let inside: bool = l.shape is .Orb && dot(c, c) < l.width * l.width
+        if !inside && (t <= 0.0f32 || t - l.width > far) { continue }
+        // How much of this big pixel the shape fills, and the glare around it.
+        let fw: f32 = std.f32.max(t, 0.05f32) * step
+        let cov: f32 = if inside { 1.0f32 } else { math.clamp01((l.width - off) / fw + 0.5f32) * std.f32.min(1.0f32, 2.0f32 * l.width / fw) }
+        let g: f32 = l.width / (l.width + (if inside { 0.0f32 } else { off * 1.6f32 }))
+        let end: f32 = l.width * 8.0f32 + 0.05f32
+        let rim: f32 = math.clamp01(1.0f32 - off * off / (end * end))
+        if l.shape is .Beam && l.glow > 0.0f32 && l.width > 0.35f32 {
+            let u: f32 = part(l.width, 0.35f32, 0.8f32)
+            let d: [f32; 3] = unit(l.right)
+            cov *= math.lerp(1.0f32, 0.16f32 + 1.1f32 * boil(dot(plus(c, mid, -1.0f32), d), now), u * u * (3.0f32 - 2.0f32 * u))
+        }
+        let body: f32 = (cov * 0.7f32 + g * g * g * 0.16f32 * rim * rim) * (1.0f32 - l.fade)
+        if l.glow < 0.0f32 { taken -= l.glow * body } else { add = plus(add, l.color, l.glow * body) }
+    }
+    let through: f32 = std.f32.exp(-taken)
+    // The own color of the ground is about 0.3 of its light, whatever the hour.
+    add = plus(add, surf, 0.3f32 * through)
+    (add, through * (if ground { std.f32.exp(-taken_surf) } else { 1.0f32 }))
+}
+
+// A light with what is the same for all pixels: where it is from the eye, and a ball around all of it.
+@derive(Copy)
+priv struct Near {
+    pub l: marrow.Light
+    pub mid: [f32; 3]
+    pub m: [f32; 3]
+    pub mm: f32
+    pub rr: f32
+    pub only_glows: bool
+}
+
+priv fn all_near(lights: [marrow.Light], eye: [f64; 3]) -> Vec<Near> {
+    let out: Vec<Near> = Vec.with_capacity<Near>(lights.len())
+    for l in lights {
+        if l.shape is .Lens { continue }
+        let mid: [f32; 3] = between(eye, l.pos)
+        let m: [f32; 3] = mid
+        let r: f32 = 0.0f32
+        if l.shape is .Ring { r = l.path[0u64] } else if !(l.shape is .Orb) {
+            let (a, b) = ends(l, mid)
+            m = plus(a, plus(b, a, -1.0f32), 0.5f32)
+            r = 0.5f32 * long_of(l, mid)
+        }
+        r += 8.0f32 * l.width + 0.05f32
+        out.push(Near { l, mid, m, mm: dot(m, m), rr: r * r, only_glows: l.power == 0.0f32 })
+    }
+    out
+}
+
+// Follows a value and notes each turn of `least` or more whose darker end is below `under`.
+priv fn follow(mut s: Spotter, now: f32, no: u32, v: f32, least: f32, under: f32, any: bool) {
+    if s.way >= 0i32 {
+        s.far_end = std.f32.max(s.far_end, v)
+        if s.far_end - v >= least && v < under {
+            if any || s.red {
+                s.times.push(now)
+                s.down_at = no
+            }
+            s.red = false
+            s.turned = s.far_end
+            s.far_end = v
+            s.way = -1i32
+        } else if s.way == 0i32 {
+            s.turned = std.f32.min(s.turned, v)
+            if v - s.turned >= least && s.turned < under {
+                if any || s.red {
+                    s.times.push(now)
+                    s.up_at = no
+                }
+                s.red = false
+                s.far_end = v
+                s.way = 1i32
+            }
+        }
+        return
+    }
+    s.far_end = std.f32.min(s.far_end, v)
+    if v - s.far_end >= least && s.far_end < under {
+        if any || s.red {
+            s.times.push(now)
+            s.up_at = no
+        }
+        s.red = false
+        s.turned = s.far_end
+        s.far_end = v
+        s.way = 1i32
+    }
+}
+
+// Most turns within one second, two of which are one flash.
+priv fn most_flashes(times: [f32]) -> f32 {
+    let best: u64 = 0u64
+    let first: u64 = 0u64
+    for i in 0u64..times.len() {
+        while times[i] - times[first] > 1.0f32 { first += 1u64 }
+        if i - first + 1u64 > best { best = i - first + 1u64 }
+    }
+    0.5f32 * best.to_f32()
+}
+
+/// What a show does to the picture, each as the most flashes within one second.
+@derive(Copy)
+priv struct Flashes {
+    /// A quarter of the whole picture turns at the same time.
+    pub quarter: f32
+    /// A quarter of all pixels sees so many, at the same time or not.
+    pub each: f32
+    /// A quarter of some part that is a third of the picture wide and high turns at the same time.
+    pub small: f32
+    /// The same for a pure red.
+    pub red: f32
+    /// The largest rise of the light of the whole picture within a tenth of a second.
+    pub jump: f32
+    /// The picture in which that was.
+    pub at: u32
+}
+
+priv struct Scene {
+    pub night: bool
+    pub spots: Vec<Spotter>
+    pub reds: Vec<Spotter>
+    // The first one is the whole picture.
+    pub panes: Vec<Pane>
+    pub red_panes: Vec<Pane>
+    pub mean: Vec<f32>
+}
+
+priv struct Watch {
+    pub eye: [f64; 3]
+    pub rays: Vec<[f32; 3]>
+    pub wide: u32
+    pub dir: [f32; 3]
+    pub floor: f64
+    /// Whether the ground is made of blocks with dark edges: only there does it show that the camera shakes.
+    pub tiled: bool
+    pub no: u32
+    pub scenes: Vec<Scene>
+}
+
+priv fn a_scene(night: bool, wide: u32) -> Scene {
+    let c: Scene = Scene { night, spots: Vec.new<Spotter>(), reds: Vec.new<Spotter>(), panes: Vec.new<Pane>(), red_panes: Vec.new<Pane>(), mean: Vec.new<f32>() }
+    let tall: u32 = wide * 9u32 / 16u32
+    for i in 0u32..(wide * tall) {
+        c.spots.push(Spotter { turned: 2.0f32, far_end: -1.0f32, way: 0i32, red: false, times: Vec.new<f32>(), up_at: 0u32, down_at: 0u32 })
+        c.reds.push(Spotter { turned: 2.0f32, far_end: -1.0f32, way: 0i32, red: false, times: Vec.new<f32>(), up_at: 0u32, down_at: 0u32 })
+    }
+    c.panes.push(Pane { x: 0u32, y: 0u32, wide, tall, way: 0i32, times: Vec.new<f32>() })
+    c.red_panes.push(Pane { x: 0u32, y: 0u32, wide, tall, way: 0i32, times: Vec.new<f32>() })
+    for iy in 0u32..5u32 {
+        for ix in 0u32..5u32 {
+            let one: Pane = Pane { x: ix * (wide - wide / 3u32) / 4u32, y: iy * (tall - tall / 3u32) / 4u32, wide: wide / 3u32, tall: tall / 3u32, way: 0i32, times: Vec.new<f32>() }
+            c.red_panes.push(Pane { x: one.x, y: one.y, wide: one.wide, tall: one.tall, way: 0i32, times: Vec.new<f32>() })
+            c.panes.push(move one)
+        }
+    }
+    c
+}
+
+priv fn a_watch(eye: [f64; 3], dir: [f32; 3], floor: f64, wide: u32) -> Watch {
+    let w: Watch = Watch { eye, rays: Vec.new<[f32; 3]>(), wide, dir, floor, tiled: false, no: 9u32, scenes: Vec.new<Scene>() }
+    w.scenes.push(a_scene(true, wide))
+    w.scenes.push(a_scene(false, wide))
+    look_to(mut w, dir)
+    w
+}
+
+// Turns the eye.
+priv fn look_to(mut w: Watch, dir: [f32; 3]) {
+    let right: [f32; 3] = unit(cross(dir, [0.0f32, 1.0f32, 0.0f32]))
+    let up: [f32; 3] = cross(right, dir)
+    let wide: u32 = w.wide
+    w.dir = dir
+    w.rays.clear()
+    let tall: u32 = wide * 9u32 / 16u32
+    for y in 0u32..tall {
+        for x in 0u32..wide {
+            // A field of view of 70 degrees, 16 to 9.
+            let u: f32 = (2.0f32 * (x.to_f32() + 0.5f32) / wide.to_f32() - 1.0f32) * 1.244f32
+            let v: f32 = (1.0f32 - 2.0f32 * (y.to_f32() + 0.5f32) / tall.to_f32()) * 0.7f32
+            w.rays.push(unit(plus(plus(dir, right, u), up, v)))
+        }
+    }
+}
+
+// How much of a pixel that is `wide` blocks wide at `x` lies on the dark edges of the blocks.
+priv fn on_edges(x: f64, wide: f32) -> f32 {
+    let half: f64 = 0.5 * std.f32.max(wide, 0.01f32).to_f64()
+    ((edges_to(x + half) - edges_to(x - half)) / (2.0 * half)).to_f32()
+}
+
+// How long the edges from zero to `x` are: a sixteenth on each side of a block.
+priv fn edges_to(x: f64) -> f64 {
+    let n: f64 = std.f64.floor(x)
+    let u: f64 = x - n
+    n * 0.125 + std.f64.min(u, 0.0625) + std.f64.max(u - 0.9375, 0.0)
+}
+
+// How bright a floor of blocks is where a ray meets it.
+priv fn tile_at(w: Watch, rd: [f32; 3], step: f32, day: bool) -> f32 {
+    let far: f32 = std.f32.min((w.floor - w.eye[1u64]).to_f32() / rd[1u64], 512.0f32)
+    let a: f32 = on_edges(w.eye[0u64] + (rd[0u64] * far).to_f64(), step * far)
+    let b: f32 = on_edges(w.eye[2u64] + (rd[2u64] * far).to_f64(), step * far / std.f32.max(-rd[1u64], 0.02f32))
+    let lines: f32 = a + b - a * b
+    (if day { 0.42f32 } else { 0.03f32 }) * (1.0f32 - 0.6f32 * lines)
+}
+
+// Notes when a quarter of a part turned the same way within four pictures.
+priv fn turn_panes(mut panes: [Pane], spots: [Spotter], across: u32, now: f32, no: u32) {
+    for i in 0u64..panes.len() {
+        let ups: u32 = 0u32
+        let downs: u32 = 0u32
+        for y in panes[i].y..(panes[i].y + panes[i].tall) {
+            for x in panes[i].x..(panes[i].x + panes[i].wide) {
+                let k: u64 = (y * across + x).to_u64()
+                if spots[k].up_at + 4u32 > no { ups += 1u32 }
+                if spots[k].down_at + 4u32 > no { downs += 1u32 }
+            }
+        }
+        let least: u32 = panes[i].wide * panes[i].tall / 4u32
+        if ups >= least && ups >= downs && panes[i].way != 1i32 {
+            panes[i].way = 1i32
+            panes[i].times.push(now)
+        } else if downs >= least && downs > ups && panes[i].way != -1i32 {
+            panes[i].way = -1i32
+            panes[i].times.push(now)
+        }
+    }
+}
+
+// The parts of the skin that were asked for: sixteen strips from left to right, each with its color and how solid it is.
+priv struct Skins {
+    pub px: Vec<u8>
+    pub known: Vec<([u16; 4], [[f32; 4]; 16])>
+}
+
+priv fn strips_of(mut s: Skins, at: [u16; 4]) -> [[f32; 4]; 16] {
+    for (skin, strips) in s.known {
+        if skin == at { return strips }
+    }
+    let strips: [[f32; 4]; 16] = [[0.0f32; 4]; 16]
+    let wide: u32 = (at[2u64] - at[0u64]).to_u32()
+    for k in 0u32..16u32 {
+        let sum: [f32; 4] = [0.0f32; 4]
+        let n: f32 = 0.0f32
+        for x in (k * wide / 16u32)..std.num.max<u32>((k + 1u32) * wide / 16u32, k * wide / 16u32 + 1u32) {
+            for y in at[1u64].to_u32()..at[3u64].to_u32() {
+                let i: u64 = ((y * SKIN + at[0u64].to_u32() + std.num.min<u32>(x, wide - 1u32)) * 4u32).to_u64()
+                let solid: f32 = s.px[i + 3u64].to_f32() / 255.0f32
+                for j in 0u64..3u64 { sum[j] += solid * math.srgb_to_linear(s.px[i + j].to_f32() / 255.0f32) }
+                sum[3u64] += solid
+                n += 1.0f32
+            }
+        }
+        for j in 0u64..3u64 { strips[k.to_u64()][j] = sum[j] / std.f32.max(sum[3u64], 0.0001f32) }
+        strips[k.to_u64()][3u64] = sum[3u64] / n
+    }
+    s.known.push((at, strips))
+    strips
+}
+
+// `v` as a piece that is turned by `q` sees it.
+priv fn turned_back(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let a: [f32; 3] = [-q[0u64], -q[1u64], -q[2u64]]
+    let b: [f32; 3] = cross(a, v)
+    plus(plus(v, b, 2.0f32 * q[3u64]), cross(a, b), 2.0f32)
+}
+
+// The solid pieces of a picture: for each pixel their color, and how much they leave of what is behind them. A piece that
+// is smaller than a pixel fills only its share.
+// `dark` are the same pieces as `pieces` in their colors of the night, which come out second.
+priv fn cover(w: Watch, mut skins: Skins, pieces: [Piece], dark: [Piece]) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+    let out: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(w.rays.len(), [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let night: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(w.rays.len(), [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let right: [f32; 3] = unit(cross(w.dir, [0.0f32, 1.0f32, 0.0f32]))
+    let up: [f32; 3] = cross(right, w.dir)
+    let step: f32 = 2.0f32 * 1.244f32 / w.wide.to_f32()
+    let tall: u32 = w.wide * 9u32 / 16u32
+    // The nearest first: what is behind it counts for what is left.
+    let order: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    for i in 0u64..pieces.len() {
+        let d: [f32; 3] = between(w.eye, pieces[i].at)
+        order.push(((std.f32.min(dot(d, d), 1.0e6f32) * 1000.0f32).to_u32(), i.to_u32()))
+    }
+    order.sort()
+    for (_, no) in order {
+        let p: Piece = pieces[no.to_u64()]
+        // A card and a dome stand on their foot, all else is around its middle.
+        let half: [f32; 3] = [p.size[0u64] * 0.5f32, p.size[1u64] * 0.5f32, p.size[2u64] * 0.5f32]
+        let mid: [f32; 3] = [0.0f32; 3]
+        let share: f32 = 1.0f32
+        match p.kind {
+            .Rim => continue
+            .Gem => share = 0.6f32
+            .Card => {
+                half[2u64] = 0.01f32
+                mid[1u64] = half[1u64]
+            }
+            .Low => {
+                half = [0.08f32 * p.size[0u64], 0.29f32 * p.size[1u64], 0.38f32 * p.size[2u64]]
+                mid = [0.84f32 * p.size[0u64], half[1u64], 0.0f32]
+            }
+            .High => {
+                half = [0.17f32 * p.size[0u64], 0.16f32 * p.size[1u64], 0.24f32 * p.size[2u64]]
+                mid = [0.57f32 * p.size[0u64], 0.74f32 * p.size[1u64], 0.0f32]
+            }
+            .Top => {
+                half = [0.4f32 * p.size[0u64], 0.01f32, 0.4f32 * p.size[2u64]]
+                mid = [0.0f32, 0.9f32 * p.size[1u64], 0.0f32]
+            }
+            .Block => {}
+        }
+        let strips: [[f32; 4]; 16] = strips_of(mut skins, p.skin)
+        let tint: [f32; 3] = color(p.rgb)
+        let tint_dark: [f32; 3] = color(dark[no.to_u64()].rgb)
+        // The sides of the piece, as they lie in the world.
+        let sides: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+        for k in 0u64..3u64 {
+            let e: [f32; 3] = [0.0f32; 3]
+            e[k] = 1.0f32
+            let s: [f32; 3] = turned_back(p.turn, e)
+            for a in 0u64..3u64 { sides[a][k] = s[a] }
+        }
+        let from_eye: [f32; 3] = plus(turned_back(p.turn, between(p.at, w.eye)), mid, -1.0f32)
+        let ball: f32 = len3(half)
+        let far: f32 = len3(from_eye)
+        // The pixels that it can be in.
+        let x0: u32 = 0u32
+        let x1: u32 = w.wide
+        let y0: u32 = 0u32
+        let y1: u32 = tall
+        let world_mid: [f32; 3] = [0.0f32; 3]
+        for k in 0u64..3u64 { world_mid[k] = -(from_eye[0u64] * sides[0u64][k] + from_eye[1u64] * sides[1u64][k] + from_eye[2u64] * sides[2u64][k]) }
+        let z: f32 = dot(world_mid, w.dir)
+        if z < -ball { continue }
+        if z > ball * 1.5f32 + 0.1f32 {
+            let cx: f32 = dot(world_mid, right) / z
+            let cy: f32 = dot(world_mid, up) / z
+            let r: f32 = ball * (1.0f32 + std.f32.max(std.f32.abs(cx), std.f32.abs(cy))) / (z - ball) + step
+            let col: f32 = (cx / 1.244f32 + 1.0f32) * 0.5f32 * w.wide.to_f32()
+            let row: f32 = (1.0f32 - cy / 0.7f32) * 0.5f32 * tall.to_f32()
+            let reach: f32 = r / step + 1.0f32
+            if col + reach < 0.0f32 || col - reach > w.wide.to_f32() || row + reach < 0.0f32 || row - reach > tall.to_f32() { continue }
+            x0 = std.f32.max(col - reach, 0.0f32).to_u32()
+            x1 = std.num.min<u32>((col + reach).to_u32() + 1u32, w.wide)
+            y0 = std.f32.max(row - reach, 0.0f32).to_u32()
+            y1 = std.num.min<u32>((row + reach).to_u32() + 1u32, tall)
+        }
+        let more: f32 = 0.5f32 * step * far
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let k: u64 = (y * w.wide + x).to_u64()
+                if out[k][3u64] < 0.01f32 { continue }
+                let rd: [f32; 3] = [dot(sides[0u64], w.rays[k]), dot(sides[1u64], w.rays[k]), dot(sides[2u64], w.rays[k])]
+                let near: f32 = -1.0e9f32
+                let last: f32 = 1.0e9f32
+                let axis: u64 = 0u64
+                for a in 0u64..3u64 {
+                    let way: f32 = if std.f32.abs(rd[a]) < 1.0e-6f32 { 1.0e-6f32 } else { rd[a] }
+                    let s: f32 = (-from_eye[a] - (half[a] + more)) / way
+                    let t: f32 = (-from_eye[a] + (half[a] + more)) / way
+                    if std.f32.min(s, t) > near {
+                        near = std.f32.min(s, t)
+                        axis = a
+                    }
+                    last = std.f32.min(last, std.f32.max(s, t))
+                }
+                if near > last || last <= 0.0f32 { continue }
+                let ground: f32 = if w.rays[k][1u64] < -0.001f32 { (w.floor - w.eye[1u64]).to_f32() / w.rays[k][1u64] } else { 1.0e9f32 }
+                if near + more > ground { continue }
+                let fills: f32 = share
+                for a in 0u64..3u64 {
+                    if a != axis { fills *= half[a] / (half[a] + more) }
+                }
+                let u: f32 = part(from_eye[0u64] + rd[0u64] * std.f32.max(near, 0.0f32), -half[0u64], half[0u64])
+                let strip: [f32; 4] = strips[std.num.min<u32>((u * 16.0f32).to_u32(), 15u32).to_u64()]
+                let on: f32 = out[k][3u64] * fills * strip[3u64] * math.clamp01(p.solid)
+                for j in 0u64..3u64 {
+                    out[k][j] += on * tint[j] * strip[j]
+                    night[k][j] += on * tint_dark[j] * strip[j]
+                }
+                out[k][3u64] -= on
+                night[k][3u64] -= on
+            }
+        }
+    }
+    (move out, move night)
+}
+
+priv fn see(mut w: Watch, lights: [marrow.Light], now: f32) {
+    let bare: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(w.rays.len(), [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    see_all(mut w, lights, bare, bare, now)
+}
+
+// The same with the solid pieces in it, as they look by night and by day.
+priv fn see_all(mut w: Watch, lights: [marrow.Light], by_night: [[f32; 4]], by_day: [[f32; 4]], now: f32) {
+    w.no += 1u32
+    let no: u32 = w.no
+    let sum: [f32; 2] = [0.0f32; 2]
+    let step: f32 = 2.0f32 * 1.244f32 / w.wide.to_f32()
+    let near: Vec<Near> = all_near(lights, w.eye)
+    for i in 0u64..w.rays.len() {
+        let rd: [f32; 3] = w.rays[i]
+        let (add, stays) = pixel_light(near, w.eye, rd, w.floor, step, now)
+        for k in 0u64..2u64 {
+            let base: f32 = if w.tiled && rd[1u64] < -0.001f32 { tile_at(w, rd, step, k == 1u64) } else if rd[1u64] < -0.001f32 { if k == 0u64 { 0.008f32 } else { 0.16f32 } } else if k == 0u64 { 0.004f32 } else { 0.45f32 }
+            let c: [f32; 3] = [0.0f32; 3]
+            let solid: [f32; 4] = if k == 0u64 { by_night[i] } else { by_day[i] }
+            for j in 0u64..3u64 { c[j] = 1.0f32 - (1.0f32 - (base * solid[3u64] + solid[j]) * stays) * std.f32.exp(-add[j]) }
+            let v: f32 = luma_of(c)
+            sum[k] += v
+            follow(mut w.scenes[k].spots[i], now, no, v, 0.1f32, 0.8f32, true)
+            if c[0u64] >= 0.8f32 * (c[0u64] + c[1u64] + c[2u64]) { w.scenes[k].reds[i].red = true }
+            // The usual rule: 20 of 320.
+            follow(mut w.scenes[k].reds[i], now, no, std.f32.max(c[0u64] - c[1u64] - c[2u64], 0.0f32), 0.0625f32, 2.0f32, false)
+        }
+    }
+    for k in 0u64..2u64 {
+        let spots: Vec<Spotter> = std.mem.replace<Vec<Spotter>>(mut w.scenes[k].spots, Vec.new<Spotter>())
+        turn_panes(mut w.scenes[k].panes, spots, w.wide, now, no)
+        w.scenes[k].spots = move spots
+        let reds: Vec<Spotter> = std.mem.replace<Vec<Spotter>>(mut w.scenes[k].reds, Vec.new<Spotter>())
+        turn_panes(mut w.scenes[k].red_panes, reds, w.wide, now, no)
+        w.scenes[k].reds = move reds
+        w.scenes[k].mean.push(sum[k] / w.rays.len().to_f32())
+    }
+}
+
+priv fn verdict(c: Scene) -> Flashes {
+    let most: Vec<u32> = Vec.new<u32>()
+    for s in c.spots { most.push((2.0f32 * most_flashes(s.times)).to_u32()) }
+    most.sort()
+    let f: Flashes = Flashes { quarter: most_flashes(c.panes[0u64].times), each: 0.5f32 * most[most.len() - most.len() / 4u64].to_f32(), small: 0.0f32, red: 0.0f32, jump: 0.0f32, at: 0u32 }
+    for p in c.panes { f.small = std.f32.max(f.small, most_flashes(p.times)) }
+    for p in c.red_panes { f.red = std.f32.max(f.red, most_flashes(p.times)) }
+    for i in 0u64..c.mean.len() {
+        for k in 1u64..7u64 {
+            if i >= k && c.mean[i] - c.mean[i - k] > f.jump {
+                f.jump = c.mean[i] - c.mean[i - k]
+                f.at = i.to_u32()
+            }
+        }
+    }
+    f
+}
+
+priv const SEE_STEP: f32 = 0.0166667f32
+
+// How the engine moves a camera that shakes.
+priv fn sway(t: f32, a: f32, b: f32, at: f32) -> f32 { 0.6f32 * std.f32.sin(t * a + at) + 0.4f32 * std.f32.cos(t * b + at * 1.7f32) }
+
+// Plays a cast as its caster sees it, with foes at the goal.
+priv fn watch_show(spell: Spell, folded: bool, stage: u32, calm: bool, wide: u32, step: f32) -> Watch {
+    watch_from(spell, folded, stage, calm, wide, step, 0.0f32, 4u32)
+}
+
+// The same. With `down` above zero the caster looks down at a floor of blocks by so many degrees, so that the spell comes
+// down as near as it can, no foe draws it away, and the camera shakes as the engine shakes it.
+priv fn watch_from(spell: Spell, folded: bool, stage: u32, calm: bool, wide: u32, step: f32, down: f32, seed: u32) -> Watch {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer { marrow.sim_close(move sim) }
+    let box: u64 = outbox_open()
+    defer { let _: bool = std.hot.try_box_drop<Outbox>(box) }
+    let close: bool = down > 0.0f32
+    let slope: f32 = std.f32.max(down, 0.1f32) * TAU / 360.0f32
+    let far: f32 = if close { std.f32.max(1.62f32 * std.f32.cos(slope) / std.f32.sin(slope), near_of(spell, stage)) } else { near_of(spell, stage) + 9.0f32 }
+    let eye: [f64; 3] = [0.0, 65.62, 0.0]
+    let to: [f64; 3] = [0.0, 64.0, far.to_f64()]
+    let ground: Vec<([f64; 3], f32)> = Vec.new<([f64; 3], f32)>()
+    if spell == .Cinder {
+        // Cracks that run away from the caster.
+        let rows: u32 = fire_cracks(stage, folded)
+        for i in 0u32..16u32 * rows {
+            let d: f32 = 0.9f32 + (fire_reach(stage, folded) - 1.2f32) * (i % 16u32).to_f32() / 15.0f32
+            let a: f32 = (if folded { TAU } else { 1.05f32 }) * ((i / 16u32).to_f32() - (rows / 2u32).to_f32()) / rows.to_f32()
+            ground.push(([(d * std.f32.sin(a)).to_f64(), 64.0, (d * std.f32.cos(a)).to_f64()], d))
+        }
+    } else if spell == .Dawn {
+        for i in 0u32..RIM {
+            let a: f32 = TAU * i.to_f32() / RIM.to_f32()
+            ground.push(([(dawn_size(stage) * std.f32.cos(a)).to_f64(), 64.0, (far + dawn_size(stage) * std.f32.sin(a)).to_f64()], i.to_f32()))
+        }
+    }
+    let c: Cast = Cast {
+        spell, folded, stage, id: 1u32, last: life(spell, folded, stage), from: [0.0, 65.4, 1.6], to, normal: [0.0f32, 1.0f32, 0.0f32]
+        hit: true, seed, ground, spots: Vec.new<Spot>(), caster: eye, look: eye
+        foot: if folded || spell == .Ward || spell == .Cinder || spell == .Sky { [0.0, 64.0, 0.0] } else { to }
+    }
+    let skins: Skins = Skins { px: skin_new(), known: Vec.new<([u16; 4], [[f32; 4]; 16])>() }
+    let feel: Feel = Feel.none()
+    if !close {
+        feel.foes.push(to)
+        feel.foes.push([1.5, 64.0, 3.0])
+    }
+    let dir: [f32; 3] = if close { [0.0f32, -std.f32.sin(slope), std.f32.cos(slope)] } else if spell == .Dawn || spell == .Storm { unit(between(eye, [0.0, 65.62, far.to_f64()])) } else { unit(between(eye, to)) }
+    let w: Watch = a_watch(eye, dir, 64.0, wide)
+    w.tiled = close
+    let trauma: f32 = 0.0f32
+    let quiet: Vec<marrow.Light> = Vec.new<marrow.Light>()
+    see(mut w, quiet, -0.1f32)
+    // What comes later than this only glows and cools.
+    let last: f32 = std.f32.min(c.last, 7.0f32)
+    let lit: f32 = 0.0f32
+    c.calm = calm
+    // The pieces are worked out in every second picture: that is still far more often than anything may flash.
+    let odd: bool = true
+    let bare: Vec<Piece> = Vec.new<Piece>()
+    let solid: (Vec<[f32; 4]>, Vec<[f32; 4]>) = cover(w, mut skins, bare, bare)
+    while c.t < last {
+        let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+        paint_cast(mut out, c)
+        soften(mut out, eye, calm)
+        if calm { lit = rise_slowly(mut out, eye, lit, step) }
+        if odd || step > 0.03f32 {
+            let dark: Vec<Piece> = Vec.new<Piece>()
+            build_cast(mut dark, c, 0.0f32)
+            let bright: Vec<Piece> = Vec.new<Piece>()
+            build_cast(mut bright, c, 1.0f32)
+            solid = cover(w, mut skins, bright, dark)
+        }
+        odd = !odd
+        let (by_day, by_night) = solid
+        see_all(mut w, out, by_night, by_day, c.t)
+        let before: f32 = c.t
+        c.t = before + step
+        if close {
+            // On the client, for only there does a spell shake the camera.
+            provide { marrow.SimHost(sim), OnlyCues(box) } { work(mut c, before, feel) }
+        } else {
+            provide { marrow.SimHost(sim), ForPlayer(box, true, true) } { work(mut c, before, feel) }
+        }
+        for one in outbox_cues(box) {
+            if one is .Shake(degrees, _) { if close && !calm { trauma = math.clamp01(trauma + math.clamp01(degrees / 6.0f32)) } }
+        }
+        if close {
+            // The engine's own shake: at most four and a half degrees, by the square of what is left of it.
+            let most: f32 = 4.5f32 * trauma * trauma * TAU / 360.0f32
+            trauma = math.clamp01(trauma - 1.8f32 * step)
+            let yaw: f32 = most * sway(c.t, 29.0f32, 47.0f32, 0.3f32)
+            let pitch: f32 = slope - most * sway(c.t, 31.0f32, 53.0f32, 1.9f32)
+            look_to(mut w, [std.f32.sin(yaw) * std.f32.cos(pitch), -std.f32.sin(pitch), std.f32.cos(yaw) * std.f32.cos(pitch)])
+        }
+        provide { marrow.SimHost(sim) } { outbox_empty(box, ME) }
+    }
+    w
+}
+
+priv fn show_of(spell: Spell, folded: bool, stage: u32, calm: bool, wide: u32, step: f32) -> [Flashes; 2] {
+    let w: Watch = watch_show(spell, folded, stage, calm, wide, step)
+    [verdict(w.scenes[0u64]), verdict(w.scenes[1u64])]
+}
+
+// Plays a seal that is held through all four stages and let go.
+priv fn show_of_seal(spell: Spell, calm: bool, night: bool, wide: u32) -> Flashes {
+    let eye: [f64; 3] = [0.0, 65.62, 0.0]
+    let dir: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let w: Watch = a_watch(eye, dir, 64.0, wide)
+    let quiet: Vec<marrow.Light> = Vec.new<marrow.Light>()
+    see(mut w, quiet, -0.1f32)
+    let r: Rune = Rune {
+        plane: Plane.facing([0.0, 65.62, 2.85], [0.0f32, 0.0f32, -1.0f32]), spell: .Some(spell), t: 0.0f32, strength: 1.0f32, drawn: cut(outline(spell)), ideal: cut(outline(spell))
+        ring: [0.0f32, 0.0f32], seed: 7u32, cast: false, held: true, wait: 0.0f32, stage: 1u32, room: 4u32, day: if night { 0.0f32 } else { 1.0f32 }
+    }
+    let now: f32 = 0.0f32
+    let lit: f32 = 0.0f32
+    r.calm = calm
+    while r.t < GONE {
+        let before: f32 = r.t
+        r.pulse += SEE_STEP
+        r.t = before + SEE_STEP
+        if before < RINGS && r.t >= RINGS { r.pulse = 0.0f32 }
+        if r.held && r.t >= RINGS + 0.02f32 {
+            r.t = RINGS + 0.02f32
+            r.wait += SEE_STEP
+            if r.stage < 4u32 && r.wait >= CHARGE[r.stage.to_u64()] {
+                r.stage += 1u32
+                r.pulse = 0.0f32
+            }
+            if r.wait > CHARGE[3u64] + 1.0f32 { r.held = false }
+        }
+        let out: Vec<marrow.Light> = Vec.new<marrow.Light>()
+        paint_rune(mut out, r)
+        soften(mut out, eye, calm)
+        if calm { lit = rise_slowly(mut out, eye, lit, SEE_STEP) }
+        see(mut w, out, now)
+        now += SEE_STEP
+    }
+    verdict(w.scenes[if night { 0u64 } else { 1u64 }])
+}
+
+test "the ruler itself: five hard flashes a second are five, a slow glow and a thin line that moves are none" {
+    let eye: [f64; 3] = [0.0, 65.62, 0.0]
+    let hard: Watch = a_watch(eye, [0.0f32, 0.0f32, 1.0f32], 64.0, 16u32)
+    let slow: Watch = a_watch(eye, [0.0f32, 0.0f32, 1.0f32], 64.0, 16u32)
+    let thin: Watch = a_watch(eye, [0.0f32, 0.0f32, 1.0f32], 64.0, PIC_W)
+    let red: Watch = a_watch(eye, [0.0f32, 0.0f32, 1.0f32], 64.0, 16u32)
+    for i in 0u32..120u32 {
+        let t: f32 = i.to_f32() / 60.0f32
+        let on: f32 = if i % 12u32 < 6u32 { 0.0f32 } else { 1.0f32 }
+        let one: [marrow.Light; 1] = [lamp([0.0, 70.0, 6.0], [1.0f32; 3], 900.0f32 * on, 80.0f32, 0.05f32)]
+        see(mut hard, one, t)
+        one[0u64].power = 450.0f32 * t
+        see(mut slow, one, t)
+        let x: f64 = (-6.0f32 + 12.0f32 * (0.5f32 * t)).to_f64()
+        one[0u64] = thread([x, 60.0, 6.0], [x, 72.0, 6.0], 0.05f32, [1.0f32; 3], 4.0f32, 0.0f32)
+        see(mut thin, one, t)
+        one[0u64] = ball([0.0, 66.0, 6.0], 4.0f32, [1.0f32, 0.05f32, 0.05f32], 0.3f32 * on)
+        see(mut red, one, t)
+    }
+    let v: Flashes = verdict(hard.scenes[0u64])
+    assert v.quarter >= 4.5f32 && v.quarter <= 5.5f32 && v.each >= 4.5f32 && v.each <= 5.5f32 && v.small >= 4.5f32 && v.jump > 0.3f32
+    let v: Flashes = verdict(slow.scenes[0u64])
+    assert v.quarter <= 0.5f32 && v.each <= 0.5f32 && v.small <= 0.5f32
+    assert verdict(thin.scenes[0u64]).small <= 0.5f32
+    let v: Flashes = verdict(red.scenes[0u64])
+    assert v.red >= 4.5f32 && v.red <= 5.5f32
+}
+
+test "the ruler sees solid pieces: a wall that comes and goes is a flash, one behind the eye is nothing" {
+    let eye: [f64; 3] = [0.0, 65.62, 0.0]
+    let skins: Skins = Skins { px: skin_new(), known: Vec.new<([u16; 4], [[f32; 4]; 16])>() }
+    for (z, least, most) in [(8.0f64, 4.5f32, 5.5f32), (-8.0f64, 0.0f32, 0.0f32)] {
+        let w: Watch = a_watch(eye, [0.0f32, 0.0f32, 1.0f32], 64.0, 16u32)
+        for i in 0u32..120u32 {
+            let some: Vec<Piece> = Vec.new<Piece>()
+            if i % 12u32 >= 6u32 { some.push(plain(.Block, [0.0, 66.0, z], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [30.0f32, 30.0f32, 1.0f32], 0xFFFFFFu32)) }
+            let (all, _) = cover(w, mut skins, some, some)
+            let no: Vec<marrow.Light> = Vec.new<marrow.Light>()
+            see_all(mut w, no, all, all, i.to_f32() / 60.0f32)
+        }
+        let v: Flashes = verdict(w.scenes[0u64])
+        assert v.quarter >= least && v.quarter <= most
+    }
+}
+
+/// Flashes within one second that are not too many: three by the usual rule. The whole picture keeps some way from it,
+/// since this one is coarse and the game is not.
+priv const MOST: f32 = 3.0f32
+
+priv const MOST_WIDE: f32 = 2.5f32
+
+/// Films of one and the same spell differ a little, so where the film once failed there is half a flash of room.
+priv const MOST_NEAR: f32 = 2.0f32
+
+// The seal of a spell and all of its stages, in one of its two forms.
+priv fn within_limits(spell: Spell, folded: bool, calm: bool) {
+    if !folded {
+        for night in [false, true] {
+            let v: Flashes = show_of_seal(spell, calm, night, PIC_W)
+            assert v.quarter <= MOST_WIDE && v.each <= MOST_WIDE && v.red <= MOST
+            if calm { assert v.small <= MOST }
+        }
+    }
+    spell_within_limits(spell, folded, calm, SEE_STEP)
+}
+
+// All stages of a spell, with a picture every `step` seconds.
+priv fn spell_within_limits(spell: Spell, folded: bool, calm: bool, step: f32) {
+    // The thin rings of an Undertow slip through a coarse picture.
+    let wide: u32 = if spell == .Quiet && folded { 48u32 } else { PIC_W }
+    for stage in 1u32..5u32 {
+        for v in show_of(spell, folded, stage, calm, wide, step) {
+            assert v.quarter <= MOST_WIDE && v.each <= MOST_WIDE && v.red <= MOST
+            // With reduced flashes no small part does either, and the day of a Dawnfall comes slowly.
+            // Slow pictures are too far apart to tell what happens within a tenth of a second.
+            if calm { assert v.small <= MOST && (spell != .Dawn || folded || step > SEE_STEP || v.jump <= 0.12f32) }
+        }
+    }
+}
+
+test "Lumen Lance never flashes too often" { within_limits(.Lance, false, false) }
+
+test "Lumen Lance never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Lance, false, true) }
+
+test "Prism never flashes too often" { within_limits(.Lance, true, false) }
+
+test "Prism never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Lance, true, true) }
+
+test "Quietfall never flashes too often" { within_limits(.Quiet, false, false) }
+
+test "Quietfall never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Quiet, false, true) }
+
+test "Undertow never flashes too often" { within_limits(.Quiet, true, false) }
+
+test "Undertow never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Quiet, true, true) }
+
+test "Inkward never flashes too often" { within_limits(.Ward, false, false) }
+
+test "Inkward never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Ward, false, true) }
+
+test "Mend never flashes too often" { within_limits(.Ward, true, false) }
+
+test "Mend never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Ward, true, true) }
+
+test "Cindercrest never flashes too often" { within_limits(.Cinder, false, false) }
+
+test "Cindercrest never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Cinder, false, true) }
+
+test "Hearth never flashes too often" { within_limits(.Cinder, true, false) }
+
+test "Hearth never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Cinder, true, true) }
+
+test "Skystep never flashes too often" { within_limits(.Sky, false, false) }
+
+test "Skystep never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Sky, false, true) }
+
+test "Blink never flashes too often" { within_limits(.Sky, true, false) }
+
+test "Blink never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Sky, true, true) }
+
+test "Stormcall never flashes too often" { within_limits(.Storm, false, false) }
+
+test "Stormcall never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Storm, false, true) }
+
+test "Static never flashes too often" { within_limits(.Storm, true, false) }
+
+test "Static never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Storm, true, true) }
+
+// The films of the game failed where all of the above passed: a floor with lines, a camera that shakes, and a spell that comes
+// down next to its caster. Fourteen degrees down is as near as a spell of the sky comes; almost level is the usual look.
+priv fn near_within_limits(spell: Spell, calm: bool) {
+    for stage in 1u32..5u32 {
+        for down in [14.0f32, 2.9f32] {
+            let w: Watch = watch_from(spell, false, stage, calm, 48u32, SEE_STEP, down, 4u32)
+            for k in 0u64..2u64 {
+                let v: Flashes = verdict(w.scenes[k])
+                assert v.quarter <= MOST_NEAR && v.each <= MOST_NEAR && v.red <= MOST
+                if calm { assert v.small <= MOST }
+            }
+        }
+    }
+}
+
+test "Stormcall next to its caster never flashes too often" { near_within_limits(.Storm, false) }
+
+test "Stormcall next to its caster never flashes too often when flashes are reduced" { near_within_limits(.Storm, true) }
+
+test "Dawnfall next to its caster never flashes too often" { near_within_limits(.Dawn, false) }
+
+test "Dawnfall next to its caster never flashes too often when flashes are reduced" { near_within_limits(.Dawn, true) }
+
+test "Quietfall next to its caster never flashes too often" { near_within_limits(.Quiet, false) }
+
+test "Dawnfall never flashes too often" { within_limits(.Dawn, false, false) }
+
+test "Dawnfall never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Dawn, false, true) }
+
+test "Noon never flashes too often" { within_limits(.Dawn, true, false) }
+
+test "Noon never flashes too often, not even in a small part, when flashes are reduced" { within_limits(.Dawn, true, true) }
+
+// A thin rod through the air that only glows.
+priv fn thread(a: [f64; 3], b: [f64; 3], width: f32, c: [f32; 3], glow: f32, fade: f32) -> marrow.Light {
+    let l: marrow.Light = marrow.Light.beam(a, b, width, c)
+    l.power = 0.0f32
+    l.reach = 0.0f32
+    l.haze = 0.0f32
+    l.glow = glow
+    l.fade = fade
+    l
+}
+
+test "a slow picture moves the magic on by all of its time, but a long pause does not" {
+    assert step_of(0.016f32) == 0.016f32
+    assert step_of(0.2f32) == 0.2f32
+    assert step_of(0.25f32) == 0.25f32
+    assert step_of(0.4f32) == 0.25f32
+    assert step_of(30.0f32) == 0.25f32
+    assert step_of(-1.0f32) == 0.0f32
+    assert step_of(0.0f32 / 0.0f32) == 0.0f32
+}
+
+// Every spell with a picture only every `step` seconds, which leaves out parts of it.
+priv fn slow_within_limits(step: f32, calm: bool) {
+    for spell in SPELLS {
+        for folded in [false, true] { spell_within_limits(spell, folded, calm, step) }
+    }
+}
+
+test "14 pictures a second flash no more than 60" { slow_within_limits(0.07f32, false) }
+
+test "14 pictures a second flash no more than 60 when flashes are reduced" { slow_within_limits(0.07f32, true) }
+
+test "9 pictures a second flash no more than 60" { slow_within_limits(0.11f32, false) }
+
+test "9 pictures a second flash no more than 60 when flashes are reduced" { slow_within_limits(0.11f32, true) }
+
+test "4 pictures a second flash no more than 60" { slow_within_limits(0.25f32, false) }
+
+test "4 pictures a second flash no more than 60 when flashes are reduced" { slow_within_limits(0.25f32, true) }

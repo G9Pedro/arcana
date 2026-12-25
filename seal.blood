@@ -1,0 +1,221 @@
+namespace arcana
+
+// The seal that a rune builds around itself. Each spell has an outline of its own, so that it is
+// known from its shape alone: a needle, a crescent, a honeycomb, a flame, wings, a saw, a sun.
+//
+// A bright line on a bright sky is no line. So every outline has a dark edge: a wider stroke with a
+// glow below zero, which takes the light behind it and leaves the line on top alone.
+
+/// Number of corners of the outline of a spell.
+pub fn corners(spell: Spell) -> u32 {
+    match spell {
+        .Lance => 8u32,
+        .Quiet => 16u32,
+        .Ward => 18u32,
+        .Cinder => 13u32,
+        .Sky => 16u32,
+        .Storm => 18u32,
+        .Dawn => 20u32,
+    }
+}
+
+/// The corner `i` of the outline of a spell. They go around once and are about one block out.
+pub fn corner(spell: Spell, i: u32) -> [f32; 2] {
+    let k: u32 = i % corners(spell)
+    let f: f32 = k.to_f32()
+    match spell {
+        // A needle with a short guard.
+        .Lance => {
+            let r: f32 = if k % 2u32 == 1u32 { 0.17f32 } else if k % 4u32 == 0u32 { 1.42f32 } else { 0.50f32 }
+            polar(r, TAU * (0.25f32 - f / 8.0f32))
+        }
+        // A crescent: the light that is left beside a hole.
+        .Quiet => {
+            if k < 10u32 {
+                polar(1.10f32, TAU * (50.0f32 + 28.89f32 * f) / 360.0f32)
+            } else {
+                let q: [f32; 2] = polar(0.88f32, TAU * (287.0f32 - 30.57f32 * (f - 9.0f32)) / 360.0f32)
+                [q[0u64] + 0.45f32, q[1u64]]
+            }
+        }
+        // The outside of seven cells.
+        .Ward => {
+            let side: f32 = (k / 3u32).to_f32() * TAU / 6.0f32 + TAU / 12.0f32
+            let cell: f32 = 0.42f32
+            let mid: [f32; 2] = polar(cell * 1.7320508f32, side)
+            let q: [f32; 2] = polar(cell, side + TAU / 6.0f32 * ((k % 3u32).to_f32() - 1.5f32))
+            [mid[0u64] + q[0u64], mid[1u64] + q[1u64]]
+        }
+        // Three tongues, the middle one leans.
+        .Cinder => {
+            let all: [[f32; 2]; 13] = [
+                [0.10f32, 1.38f32], [0.34f32, 0.62f32], [0.52f32, 0.44f32], [0.86f32, 0.84f32], [0.92f32, 0.02f32],
+                [0.70f32, -0.58f32], [0.24f32, -0.90f32], [-0.24f32, -0.90f32], [-0.72f32, -0.56f32], [-0.94f32, 0.10f32],
+                [-0.74f32, 0.98f32], [-0.42f32, 0.40f32], [-0.18f32, 0.66f32],
+            ]
+            all[k.to_u64()]
+        }
+        // Two wings, swept up, with three feathers each.
+        .Sky => {
+            let half: [[f32; 2]; 8] = [
+                [0.0f32, 0.34f32], [0.42f32, 0.36f32], [1.52f32, 1.02f32], [1.08f32, 0.36f32],
+                [1.22f32, 0.24f32], [0.74f32, -0.10f32], [0.82f32, -0.28f32], [0.26f32, -0.50f32],
+            ]
+            if k < 8u32 {
+                half[k.to_u64()]
+            } else if k == 8u32 {
+                [0.0f32, -0.92f32]
+            } else {
+                let q: [f32; 2] = half[(16u32 - k).to_u64()]
+                [-q[0u64], q[1u64]]
+            }
+        }
+        // A saw blade: each tooth climbs slowly and drops at once.
+        .Storm => {
+            let tooth: f32 = (k / 2u32).to_f32() * TAU / 9.0f32
+            if k % 2u32 == 0u32 { polar(1.20f32, tooth) } else { polar(0.80f32, tooth + TAU * 0.018f32) }
+        }
+        // Rays, long and short by turns.
+        .Dawn => {
+            let r: f32 = if k % 2u32 == 1u32 { 0.74f32 } else if k % 4u32 == 0u32 { 1.40f32 } else { 1.04f32 }
+            polar(r, TAU * (0.25f32 - f / 20.0f32))
+        }
+    }
+}
+
+/// How far the drawn rune is turned from the upright one, for the runes that point somewhere.
+pub fn turn_of(spell: Spell, ideal: [[f32; 2]]) -> f32 {
+    if ideal.len() < POINTS {
+        return 0.0f32
+    }
+    let a: [f32; 2] = ideal[0u64]
+    let z: [f32; 2] = ideal[POINTS - 1u64]
+    match spell {
+        .Lance => std.f32.atan2(z[1u64] - a[1u64], z[0u64] - a[0u64]) - TAU * 0.25f32,
+        .Sky => {
+            let top: [f32; 2] = ideal[POINTS / 2u64]
+            std.f32.atan2(top[1u64] - (a[1u64] + z[1u64]) * 0.5f32, top[0u64] - (a[0u64] + z[0u64]) * 0.5f32) - TAU * 0.25f32
+        }
+        _ => 0.0f32,
+    }
+}
+
+// How far a copy of the outline is turned to lie exactly between the points of the one inside it.
+// Shapes that point somewhere are not turned at all.
+priv fn half_step(spell: Spell) -> f32 {
+    match spell {
+        .Ward => TAU / 12.0f32,
+        .Storm => TAU / 18.0f32,
+        .Dawn => TAU / 20.0f32,
+        .Quiet => TAU * 0.5f32,
+        .Lance => 0.0f32,
+        .Cinder => 0.0f32,
+        .Sky => 0.0f32,
+    }
+}
+
+// How wide the dark stroke under a line is: one block pixel more on each side. What a stroke costs
+// grows with its width, far more than with its length.
+priv fn edge_of(width: f32) -> f32 {
+    width + 0.05f32
+}
+
+// Both wings, each swung back by `fold` around the line between them.
+priv fn paint_wings(mut out: Vec<marrow.Light>, p: Plane, size: f32, fold: f32, width: f32, c: [f32; 3], glow: f32, dark: f32, fade: f32) {
+    let right: Plane = Plane.tipped(p, fold, TAU * 0.25f32)
+    let left: Plane = Plane.tipped(p, -fold, TAU * 0.25f32)
+    for i in 0u32..16u32 {
+        let side: Plane = if i < 8u32 { right } else { left }
+        let a: [f32; 2] = corner(.Sky, i)
+        let b: [f32; 2] = corner(.Sky, i + 1u32)
+        let from: [f32; 2] = [a[0u64] * size, a[1u64] * size]
+        let to: [f32; 2] = [b[0u64] * size, b[1u64] * size]
+        if dark > 0.0f32 {
+            out.push(line(side, from, to, edge_of(width), [0.0f32; 3], -dark, fade))
+        }
+        out.push(line(side, from, to, width, c, glow, fade))
+    }
+}
+
+// A bolt: three strokes of different length that lose their weight on the way down.
+priv fn paint_bolt(mut out: Vec<marrow.Light>, p: Plane, size: f32, on: f32, c: [f32; 3], glow: f32, dark: f32, fade: f32) {
+    let ends: [[f32; 2]; 6] = [
+        [0.26f32, 1.0f32], [-0.30f32, 0.02f32],
+        [-0.34f32, 0.04f32], [0.36f32, 0.16f32],
+        [0.30f32, 0.18f32], [-0.24f32, -1.05f32],
+    ]
+    let wide: [f32; 6] = [0.17f32, 0.10f32, 0.08f32, 0.09f32, 0.12f32, 0.012f32]
+    for k in 0u64..3u64 {
+        let a: [f32; 2] = ends[k * 2u64]
+        let b: [f32; 2] = ends[k * 2u64 + 1u64]
+        let q: f32 = part(on, 0.28f32 * k.to_f32(), 0.28f32 * k.to_f32() + 0.44f32)
+        for j in 0u32..3u32 {
+            let u: f32 = j.to_f32() / 3.0f32 * q
+            let v: f32 = (j.to_f32() + 1.0f32) / 3.0f32 * q
+            if v <= u {
+                break
+            }
+            let from: [f32; 2] = [math.lerp(a[0u64], b[0u64], u) * size, math.lerp(a[1u64], b[1u64], u) * size]
+            let to: [f32; 2] = [math.lerp(a[0u64], b[0u64], v) * size, math.lerp(a[1u64], b[1u64], v) * size]
+            let w: f32 = math.lerp(wide[k * 2u64], wide[k * 2u64 + 1u64], (u + v) * 0.5f32) * size
+            if dark > 0.0f32 {
+                out.push(line(p, from, to, w + HAIR * 1.3f32, [0.0f32; 3], -dark, fade))
+            }
+            out.push(line(p, from, to, w, c, glow, fade))
+        }
+    }
+}
+
+// The part `on` of the outline, `size` big. It runs around once like a pen. `dark` is how strong its
+// dark edge is. Returns where the pen is.
+priv fn paint_outline(
+    mut out: Vec<marrow.Light>,
+    p: Plane,
+    spell: Spell,
+    size: f32,
+    on: f32,
+    width: f32,
+    c: [f32; 3],
+    glow: f32,
+    dark: f32,
+    fade: f32,
+) -> [f32; 2] {
+    let n: u32 = corners(spell)
+    let run: f32 = math.clamp01(on) * n.to_f32()
+    let tip: [f32; 2] = corner(spell, 0u32)
+    for i in 0u32..n {
+        let q: f32 = math.clamp01(run - i.to_f32())
+        if q <= 0.0f32 {
+            break
+        }
+        let a: [f32; 2] = corner(spell, i)
+        let b: [f32; 2] = corner(spell, i + 1u32)
+        tip = [math.lerp(a[0u64], b[0u64], q), math.lerp(a[1u64], b[1u64], q)]
+        let from: [f32; 2] = [a[0u64] * size, a[1u64] * size]
+        let to: [f32; 2] = [tip[0u64] * size, tip[1u64] * size]
+        if dark > 0.0f32 {
+            out.push(line(p, from, to, edge_of(width), [0.0f32; 3], -1.2f32 * dark, fade))
+        }
+        out.push(line(p, from, to, width, c, glow, fade))
+    }
+    [tip[0u64] * size, tip[1u64] * size]
+}
+
+test "every spell has an outline of its own that goes around once" {
+    for spell in SPELLS {
+        let n: u32 = corners(spell)
+        let around: f32 = 0.0f32
+        for i in 0u32..n {
+            let a: [f32; 2] = corner(spell, i)
+            let b: [f32; 2] = corner(spell, i + 1u32)
+            assert far(a, b) > 0.05f32 && far(a, b) < 1.6f32
+            assert far(a, [0.0f32, 0.0f32]) < 1.9f32
+            around += std.f32.atan2(a[0u64] * b[1u64] - a[1u64] * b[0u64], a[0u64] * b[0u64] + a[1u64] * b[1u64])
+        }
+        // The crescent goes around its hole, not around the middle.
+        assert spell == .Quiet || std.f32.abs(std.f32.abs(around) - TAU) < 0.01f32
+        let first: [f32; 2] = corner(spell, 0u32)
+        let last: [f32; 2] = corner(spell, n)
+        assert far(first, last) < 1.0e-5f32
+    }
+}

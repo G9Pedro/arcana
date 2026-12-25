@@ -1,0 +1,745 @@
+namespace arcana
+
+// The server's half. It keeps the book of each player, rules on every ask, does the deeds of the
+// casts it allowed, and tells the players nearby what to draw.
+//
+// Singleplayer goes the same way: there is one path, so there is one set of rules. Nothing here may
+// use the screen, the keys or the sound card, because a dedicated server has none of them.
+
+/// Key of the books in the world's save. Each player has their own.
+pub const BOOK_KEY: u64 = 0xA2CA_7A00_0000_0001u64
+
+/// Seconds of a tick.
+priv const TICK: f32 = 0.05f32
+
+/// Height of the eye above the feet.
+priv const EYE: f64 = 1.62
+
+/// Ink that a cast took, until it is sure that the cast happened.
+@derive(Copy)
+priv struct Paid {
+    pub num: u32
+    pub spell: Spell
+    pub ink: f32
+    pub hit: bool
+}
+
+/// A player who has Arcana.
+priv struct Seat {
+    pub id: u32
+    pub session: u32
+    pub number: u32
+    pub key: u64
+    pub book: Book
+    pub changed: bool
+    pub told: u32
+    pub unsaved: f32
+    pub last: u64
+    pub cast_at: [u64; 7]
+    pub streak: u32
+    pub seen: u32
+    pub feel: Feel
+    pub eye: [f64; 3]
+    pub dim: i32
+    pub casts: Vec<Cast>
+    /// Whether the spells of this player take blocks: the setting of the server when they came.
+    pub digs: bool = true
+    pub paid: Vec<Paid>
+    /// Checks in a row in which nobody knew where the player is.
+    pub away: u32 = 0u32
+    /// Keeps this player from filling the log.
+    pub hush: Hush = Hush { at: 0u64, held: 0u32 }
+    /// Whether others see a seal in front of this player.
+    pub shown: bool = false
+    /// What they heard of it last.
+    pub shown_as: Sign = Sign { who: 0u32, session: 0u32, on: false, spell: .Lance, folded: false, stage: 1u32, room: 1u32, seed: 0u32, turn: 0.0f32, off: [0.0f32, 0.0f32, 1.0f32] }
+    /// How many signs the player may still send.
+    pub sign_room: f32 = SIGN_ROOM
+    /// What the world's save held for this player when it was last read or written.
+    pub base: Page = Page { len: -1i64, raw: [0u8; 72] }
+    /// The save holds something that must not be written over, so this book is only for now.
+    pub locked: bool = false
+    /// The save holds the book of another world. This seat is over.
+    pub foreign: bool = false
+}
+
+/// What the world's save answered for a book: its length or why there is none, and its first bytes.
+@derive(Copy)
+priv struct Page {
+    pub len: i64
+    pub raw: [u8; 72]
+}
+
+/// Lets one line through every few seconds, and counts the others.
+@derive(Copy)
+priv struct Hush {
+    pub at: u64
+    pub held: u32
+}
+
+/// Seconds between two lines of one player.
+priv const HUSH: f32 = 5.0f32
+
+// Whether a line may be written now, and how many were held back since the last one.
+@overflow(wrap)
+priv fn may_speak(mut h: Hush, now: u64) -> Option<u32> {
+    if seconds(h.at, now) < HUSH {
+        h.held += 1u32
+        return .None
+    }
+    let held: u32 = h.held
+    h.at = std.num.max<u64>(now, 1u64)
+    h.held = 0u32
+    .Some(held)
+}
+
+// Says in the log why something did not happen. A spell that fails must never fail in silence, and a
+// client that asks for nonsense all day must not fill the log.
+priv fn note_no(mut h: Hush, who: u32, what: str) needs { marrow.Core } {
+    let .Some(held) = may_speak(mut h, marrow.Core.monotonic_ns()) else { return }
+    let more: str = if held > 0u32 { " (${held} more lines held back)" } else { "" }
+    marrow.Core.log(marrow.LogLevel.Info, "arcana: player ${who}: ${what}${more}")
+}
+
+// The state of the server could not be had, so a turn is skipped. The log itself drops repeats.
+priv fn note_busy(what: str) needs { marrow.Core } {
+    marrow.Core.log(marrow.LogLevel.Warn, "arcana: ${what} was busy, one turn is skipped")
+}
+
+/// All players who have Arcana.
+priv struct Keeper {
+    pub seats: Vec<Seat>
+    pub beats: u32
+    /// For lines about players who have no seat.
+    pub hush: Hush = Hush { at: 0u64, held: 0u32 }
+}
+
+priv fn keeper_new() -> Keeper {
+    Keeper { seats: Vec.new<Seat>(), beats: 0u32 }
+}
+
+@overflow(wrap)
+priv fn book_key(id: u32) -> Option<u64> needs { marrow.WorldRead } {
+    // Without a name nobody can say whose book it is, and one for all would mix them up.
+    match marrow.WorldRead.player_uuid(id) {
+        .Some((high, low)) => .Some(BOOK_KEY ^ (high * 0x9E37_79B9_7F4A_7C15u64) ^ low),
+        .None => .None,
+    }
+}
+
+/// The setting that lets spells break blocks. Only that of the server counts.
+pub const BREAK_BLOCKS: str = "break_blocks"
+
+// Reads it, and puts it down where it is not there yet, so that it can be found.
+priv fn may_dig() -> bool needs { marrow.Core, marrow.Save } {
+    let word: str = marrow.Save.cfg_get(BREAK_BLOCKS, "")
+    if word.len() == 0u64 {
+        marrow.Save.cfg_set(BREAK_BLOCKS, "true")
+        return true
+    }
+    if yes_or_no(word) is .Some(on) { return on }
+    // Someone wanted something. What is not broken can still be broken later.
+    marrow.Core.log(marrow.LogLevel.Warn, "arcana: ${BREAK_BLOCKS} in config/arcana.bcfg is neither true nor false, so it counts as false")
+    false
+}
+
+/// Goes into the key under which a damaged book is laid aside.
+priv const ASIDE: u64 = 0x5A5A_0000_0000_0000u64
+
+/// The largest thing that is laid aside.
+priv const ASIDE_MAX: i64 = 4096i64
+
+priv fn read_page(key: u64) -> Page needs { marrow.Save } {
+    let raw: [u8; 72] = [0u8; 72]
+    let len: i64 = marrow.Save.load_blob(key, mut raw)
+    if len < 0i64 { Page { len, raw: [0u8; 72] } } else { Page { len, raw } }
+}
+
+priv fn same_page(a: Page, b: Page) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..BOOK_BYTES {
+        if a.raw[i] != b.raw[i] { return false }
+    }
+    true
+}
+
+/// A book as it came out of the save.
+priv struct Opened {
+    pub book: Book
+    pub base: Page
+    pub locked: bool
+}
+
+// Opens the book of a player, or says `.None` as long as the save cannot be read. Only `-1` means that
+// there is none. What is there but is no book of this version is never lost: a newer one is left alone,
+// and a damaged one is laid aside under a second key before a new book takes its place.
+priv fn open_page(key: u64, who: u32) -> Option<Opened> needs { marrow.Core, marrow.Save } {
+    let page: Page = read_page(key)
+    if page.len < -1i64 { return .None }
+    if page.len == -1i64 { return .Some(Opened { book: Book.empty(), base: page, locked: false }) }
+    if page.len == BOOK_BYTES.to_i64() {
+        if Book.unpack(page.raw) is .Some(b) { return .Some(Opened { book: move b, base: page, locked: false }) }
+    }
+    let version: u32 = if page.len >= 4i64 { wire.get_u32_le(page.raw, 0u64) } else { 0u32 }
+    if version > BOOK_VERSION && version < 1000u32 {
+        marrow.Core.log(marrow.LogLevel.Warn, "arcana: the book of player ${who} is from a newer Arcana. It is left as it is, and nothing learned now is saved")
+        return .Some(Opened { book: Book.empty(), base: page, locked: true })
+    }
+    if lay_aside(key, page.len) {
+        let fresh: Vec<u8> = Book.pack(Book.empty())
+        if marrow.Save.save_blob(key, fresh) {
+            marrow.Core.log(marrow.LogLevel.Warn, "arcana: the book of player ${who} is damaged. It is kept under a second key, and a new one is begun")
+            return .Some(Opened { book: Book.empty(), base: page_of(fresh), locked: false })
+        }
+    }
+    marrow.Core.log(marrow.LogLevel.Warn, "arcana: the book of player ${who} is damaged and could not be laid aside. It is left as it is, and nothing learned now is saved")
+    .Some(Opened { book: Book.empty(), base: page, locked: true })
+}
+
+// Whether all of it lies under the second key now. An older one there is not written over.
+priv fn lay_aside(key: u64, len: i64) -> bool needs { marrow.Save } {
+    if len < 0i64 || len > ASIDE_MAX || read_page(key ^ ASIDE).len != -1i64 { return false }
+    let all: Vec<u8> = Vec.new<u8>()
+    for _ in 0i64..len { all.push(0u8) }
+    marrow.Save.load_blob(key, mut all.view_of_mut()) == len && marrow.Save.save_blob(key ^ ASIDE, all)
+}
+
+priv fn page_of(raw: [u8]) -> Page {
+    let p: Page = Page { len: BOOK_BYTES.to_i64(), raw: [0u8; 72] }
+    for i in 0u64..BOOK_BYTES { p.raw[i] = raw[i] }
+    p
+}
+
+priv fn seconds(from: u64, now: u64) -> f32 {
+    if from == 0u64 || now < from { 1.0e6f32 } else { ((now - from).to_f64() / 1.0e9).to_f32() }
+}
+
+priv fn tell_one(id: u32, m: Word) needs { marrow.Net } {
+    let _: bool = marrow.Net.send_player(id, marrow.channel_hash(TO_CLIENT), Word.pack(m))
+}
+
+// To everyone who sees the place, and to the caster in any case. A word that comes twice does no harm.
+priv fn tell_all(s: Seat, m: Word) needs { marrow.Net } {
+    let raw: Vec<u8> = Word.pack(m)
+    let (cx, cz) = chunk_of(s.eye)
+    let _: bool = marrow.Net.send_tracking(s.dim, cx, cz, marrow.channel_hash(TO_CLIENT), raw)
+    let _: bool = marrow.Net.send_player(s.id, marrow.channel_hash(TO_CLIENT), raw)
+}
+
+priv fn chunk_of(p: [f64; 3]) -> (i32, i32) {
+    (std.f64.floor(p[0u64] / 16.0).to_i32(), std.f64.floor(p[2u64] / 16.0).to_i32())
+}
+
+// Writes a book down. Returns false when that has to be tried again. It only takes the place of what
+// this seat read or wrote itself: anything else there belongs to another world or another seat.
+priv fn keep(mut s: Seat) -> bool needs { marrow.Core, marrow.Save } {
+    if s.unsaved <= 0.0f32 { return true }
+    if s.locked || s.foreign {
+        s.unsaved = 0.0f32
+        return true
+    }
+    let there: Page = read_page(s.key)
+    if there.len < -1i64 { return false }
+    if !same_page(there, s.base) {
+        marrow.Core.log(marrow.LogLevel.Warn, "arcana: the save holds another book for player ${s.id} than the one that was opened. It is left as it is and opened anew")
+        s.foreign = true
+        s.unsaved = 0.0f32
+        return true
+    }
+    let raw: Vec<u8> = Book.pack(s.book)
+    if !marrow.Save.save_blob(s.key, raw) { return false }
+    s.base = page_of(raw)
+    s.unsaved = 0.0f32
+    true
+}
+
+// Tells a client that it has no seat, so that it greets again. Its book stays as it is over there.
+priv fn no_seat(who: u32, session: u32, spell: Spell, number: u32) needs { marrow.Net } {
+    tell_one(who, Word { why: .Lost, who, spell, num: session, extra: number, amount: KEEP_YOURS, book: Book.empty() })
+}
+
+priv fn note_change(mut s: Seat) {
+    s.changed = true
+    s.unsaved = std.f32.max(s.unsaved, 0.01f32)
+}
+
+/// Hears what clients ask.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(root) = roots(true) else { return }
+    match std.hot.try_box_claim<Keeper>(root.keep) {
+        .Claimed { value } => {
+            let k: Keeper = move value
+            let buf: [u8; 128] = [0u8; 128]
+            // Nobody may keep the server busy with asking.
+            for _ in 0u32..64u32 {
+                let .Some((who, len)) = marrow.Net.recv(marrow.channel_hash(TO_SERVER), mut buf) else { break }
+                let n: u64 = len.to_u64()
+                if who == marrow.LOCAL_PLAYER_ID {
+                    // A client that has just come in may not know its own number yet. On the server 0 is
+                    // nobody: a seat for it would stay forever, and the casts come under the real number.
+                    // The client greets again until it is answered.
+                    marrow.Core.log(marrow.LogLevel.Info, "arcana: a message from a player without a number is left out")
+                    continue
+                }
+                if n == HELLO_BYTES && wire.get_u32_le(buf, 0u64) == ASK_VERSION {
+                    greet(mut k, who, wire.get_u32_le(buf, 4u64))
+                } else if n == SIGN_BYTES {
+                    if Sign.unpack(buf[0u64..SIGN_BYTES]) is .Some(one) {
+                        for i in 0u64..k.seats.len() {
+                            if k.seats[i].id == who { heed(mut k.seats[i], one) }
+                        }
+                    }
+                } else if n == ASK_BYTES {
+                    if Ask.unpack(buf[0u64..ASK_BYTES]) is .Some(a) {
+                        let known: bool = false
+                        for q in k.seats { known = known || q.id == who }
+                        if !known {
+                            // The seat was given up while the player could not be found. The client has
+                            // its answer and does not greet again, so it has to be asked in here.
+                            greet(mut k, who, a.session)
+                            let got: bool = false
+                            for q in k.seats { got = got || q.id == who }
+                            if got {
+                                note_no(mut k.hush, who, "had no seat any more and got one again")
+                            } else {
+                                no_seat(who, a.session, a.spell, a.number)
+                            }
+                        }
+                        for i in 0u64..k.seats.len() {
+                            if k.seats[i].id == who {
+                                judge(mut k.seats[i], a, root.out)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+        }
+        _ => note_busy("the list of players"),
+    }
+}
+
+// Gives a player a seat, or takes them into a new session. Without a book that can be read there is
+// neither a seat nor an answer: the client greets again, and by then it may be there.
+priv fn greet(mut k: Keeper, who: u32, session: u32) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Save } {
+    let .Some(key) = book_key(who) else {
+        note_no(mut k.hush, who, "has to wait: the server does not know yet who they are")
+        return
+    }
+    // Who comes back at once has another number, and the old seat may hold what is not saved yet.
+    let i: u64 = 0u64
+    while i < k.seats.len() {
+        let old: bool = k.seats[i].key == key && k.seats[i].id != who
+        // Another session may be another world, where another book lies.
+        let moved: bool = k.seats[i].id == who && k.seats[i].session != session
+        if moved {
+            let there: Page = read_page(key)
+            if there.len < -1i64 {
+                note_no(mut k.hush, who, "has to wait: their book cannot be read yet")
+                return
+            }
+            moved = k.seats[i].foreign || k.seats[i].key != key || !same_page(there, k.seats[i].base)
+        }
+        if !old && !moved {
+            i += 1u64
+            continue
+        }
+        if old && !keep(mut k.seats[i]) {
+            note_no(mut k.hush, who, "has to wait: their book cannot be saved yet")
+            return
+        }
+        let dim: i32 = k.seats[i].dim
+        let eye: [f64; 3] = k.seats[i].eye
+        end_all(mut k.seats[i], dim, eye)
+        let _: Result<Seat, std.NotFound> = try { k.seats.remove(i)? }
+    }
+    let at: u64 = k.seats.len()
+    for i in 0u64..k.seats.len() {
+        if k.seats[i].id == who { at = i }
+    }
+    if at == k.seats.len() {
+        let .Some(o) = open_page(key, who) else {
+            note_no(mut k.hush, who, "has to wait: their book cannot be read yet")
+            return
+        }
+        k.seats.push(Seat {
+            base: o.base, locked: o.locked, id: who, session, number: 0u32, key, book: o.book.clone(), changed: false, told: 0u32, unsaved: 0.0f32, last: 0u64, cast_at: [0u64; 7]
+            streak: 0u32, seen: 0u32, feel: Feel.none(), eye: [0.0f64; 3], dim: 0i32, casts: Vec.new<Cast>(), digs: may_dig(), paid: Vec.new<Paid>()
+        })
+        // What happened before is no news.
+        if marrow.WorldRead.senses(who) is .Some(f) {
+            for n in f.news { k.seats[at].seen = std.num.max<u32>(k.seats[at].seen, n.number) }
+        }
+    } else if k.seats[at].session != session {
+        let dim: i32 = k.seats[at].dim
+        let eye: [f64; 3] = k.seats[at].eye
+        hide(mut k.seats[at], dim, eye)
+        // The client began anew, and so do its numbers. The clock of the server goes on.
+        k.seats[at].session = session
+        k.seats[at].digs = may_dig()
+        k.seats[at].number = 0u32
+        // Its numbers begin again at one. News of an old spell must not pay for a new one.
+        k.seats[at].casts.clear()
+        k.seats[at].paid.clear()
+    }
+    tell_one(who, Word { why: .Here, who, num: session, book: k.seats[at].book.clone() })
+}
+
+/// Whether an ask was heard before, or comes from another session. Numbers only go up.
+pub fn is_stale(session: u32, number: u32, a: Ask) -> bool {
+    a.session != session || a.number <= number
+}
+
+// Rules on one ask, and lets the spell go.
+priv fn judge(mut s: Seat, asked: Ask, box: u64) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    if is_stale(s.session, s.number, asked) {
+        note_no(mut s.hush, s.id, "an ask was dropped, it was heard before or is from another session")
+        if asked.session != s.session {
+            // Nothing is done and no number changes, so a repeated message gains nothing. A client that
+            // really is in that session greets again, and only a greeting can begin a new one.
+            tell_one(s.id, Word { why: .Lost, who: s.id, spell: asked.spell, num: asked.session, extra: asked.number, book: s.book.clone() })
+        }
+        return
+    }
+    let a: Ask = asked.clone()
+    s.number = a.number
+    let .Some((feet, _, _)) = marrow.WorldRead.player_pose(s.id) else {
+        // Without a place there is no spell, but the client must hear of it: it has taken the ink already.
+        note_no(mut s.hush, s.id, "${name_of(a.spell, a.folded)} was not allowed: the server does not know where the player is")
+        tell_one(s.id, Word { why: .No, who: s.id, spell: a.spell, num: a.number, extra: NO_BUSY, book: s.book.clone() })
+        let dim: i32 = s.dim
+        let eye: [f64; 3] = s.eye
+        hide(mut s, dim, eye)
+        return
+    }
+    s.eye = [feet.x, feet.y + EYE, feet.z]
+    s.dim = marrow.WorldRead.player_dim(s.id)
+    s.feel = feel_now(s.id, s.eye, s.dim, [])
+    let k: u64 = page(a.spell)
+    // A rune that is drawn with its token in hand is learned by drawing it.
+    let book: Book = s.book.clone()
+    let (token, _) = token_of(a.spell)
+    let first: bool = !s.feel.free && book.rank[k] == 0u32 && s.feel.holds(token) && (book.awake || a.spell == .Lance)
+    if first {
+        book.awake = true
+        book.rank[k] = 1u32
+        book.ink = ink_room(book)
+    }
+    let now: u64 = marrow.Core.monotonic_ns()
+    let known: Known = Known {
+        book: book.clone(), alive: !s.feel.dead, free: s.feel.free, eye: s.eye, since: seconds(s.last, now), rested: seconds(s.cast_at[k], now), streak: s.streak
+    }
+    match rule(known, a) {
+        .No(why) => {
+            note_no(mut s.hush, s.id, "${name_of(a.spell, a.folded)} was not allowed: ${why_not(reason_id(why))}")
+            tell_one(s.id, Word { why: .No, who: s.id, spell: a.spell, num: a.number, extra: reason_id(why), book: s.book.clone() })
+            let dim: i32 = s.dim
+            let eye: [f64; 3] = s.eye
+            hide(mut s, dim, eye)
+        }
+        .Yes(stage, power) => {
+            s.last = now
+            s.cast_at[k] = now
+            s.book = move book
+            a.stage = stage
+            a.dir = straight(a.dir)
+            a.normal = straight(a.normal)
+            a.to = leash(s.eye, a.to, reach_of(a.spell, a.folded, stage), falls(a.spell))
+            // The foe under the crosshair is meant, as the server sees it. When the client saw the same one,
+            // its goal stays, and the picture is where the deed is.
+            let sure: Ask = a.clone()
+            let meant: bool = onto_foe(mut sure, s.eye, s.dim)
+            let moved: bool = false
+            if meant {
+                let off: [f32; 3] = between(a.to, sure.to)
+                moved = dot(off, off) > AIM_DRIFT * AIM_DRIFT
+                if moved { a.to = sure.to }
+                a.normal = sure.normal
+                a.hit = sure.hit
+            }
+            if !meant && !falls(a.spell) && !(a.spell == .Quiet && stage >= 3u32) && !(a.spell == .Sky && !a.folded) {
+                // Nobody reaches through a wall.
+                let way: [f32; 3] = between(s.eye, a.to)
+                let long: f32 = std.f32.sqrt(dot(way, way))
+                if long > 0.5f32 {
+                    if ray(s.dim, s.eye, unit(way), long - 0.3f32) is .Some(h) {
+                        a.to = [h.hit_pos.x, h.hit_pos.y, h.hit_pos.z]
+                        a.normal = face_normal(h.face)
+                        a.hit = true
+                    }
+                }
+            }
+            pay(mut s, a, first)
+            // A Stormcall tells of each of its bolts anyway.
+            if moved && a.spell != .Storm {
+                tell_one(s.id, Word { why: .Land, who: s.id, spell: a.spell, num: a.number, at: a.to, book: s.book.clone() })
+            }
+            release(mut s, a, power, box)
+        }
+    }
+}
+
+// Takes the ink and what has to be in a hand, and writes into the book what was learned.
+priv fn pay(mut s: Seat, a: Ask, first: bool) needs { marrow.Core, marrow.Net, marrow.WorldWrite } {
+    let clean: bool = a.miss <= TRUE_HAND
+    s.streak = if clean { s.streak + 1u32 } else { 0u32 }
+    if s.feel.free {
+        return
+    }
+    let k: u64 = page(a.spell)
+    let rose: bool = first
+    note_change(mut s)
+    if first {
+        let (token, _) = token_of(a.spell)
+        note_reply(marrow.ACT_TAKE, marrow.WorldWrite.act(s.id, marrow.Act.take(0u32, prim.id_hash_full(token), 1u32)))
+    } else if is_ripe(s.book, a.spell) {
+        let (gift, _) = gift_of(s.book.rank[k])
+        if s.feel.holds(gift) {
+            note_reply(marrow.ACT_TAKE, marrow.WorldWrite.act(s.id, marrow.Act.take(0u32, prim.id_hash_full(gift), 1u32)))
+            ascend(mut s.book, a.spell)
+            rose = true
+        }
+    }
+    let ink: f32 = std.f32.min(cost(a.spell, a.stage), s.book.ink)
+    s.book.ink -= ink
+    s.paid.push(Paid { num: a.number, spell: a.spell, ink, hit: false })
+    if s.paid.len() > 32u64 {
+        s.paid = s.paid.slice(s.paid.len() - 32u64, s.paid.len()).clone()
+    }
+    teach(mut s, a.spell, (1.0f32 + (if clean { 1.5f32 } else { 0.0f32 })) * a.stage.to_f32())
+    if rose {
+        tell_one(s.id, Word { why: .Rose, who: s.id, spell: a.spell, num: a.number, extra: s.book.rank[k], book: s.book.clone() })
+    }
+}
+
+priv fn teach(mut s: Seat, spell: Spell, much: f32) needs { marrow.Net } {
+    if s.feel.free {
+        return
+    }
+    note_change(mut s)
+    if learn(mut s.book, spell, much) {
+        tell_one(s.id, Word { why: .Ripe, who: s.id, spell, book: s.book.clone() })
+    }
+}
+
+// The spell leaves, here and for everyone who can see it.
+priv fn release(mut s: Seat, a: Ask, power: f32, box: u64) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    let c: Cast = cast_of(a, power, s.eye, s.dim)
+    provide { ForPlayer(box, alone(), s.digs) } {
+        release_sound(c)
+        begin(c, a.dir)
+    }
+    if a.spell == .Ward && !a.folded {
+        for i in 0u64..s.casts.len() {
+            if s.casts[i].spell == .Ward && !s.casts[i].folded { s.casts[i].last = s.casts[i].t }
+        }
+    }
+    s.casts.push(move c)
+    outbox_empty(box, s.id)
+    let (cx, cz) = chunk_of(s.eye)
+    let raw: Vec<u8> = Show.pack(Show { who: s.id, dim: s.dim, power, eye: s.eye, ask: a.clone() })
+    let _: bool = marrow.Net.send_tracking(s.dim, cx, cz, marrow.channel_hash(TO_OTHERS), raw)
+    // The seal falls into the spell, so nobody has to put it out.
+    s.shown = false
+    tell_one(s.id, Word { why: .Book, who: s.id, book: s.book.clone() })
+    s.changed = false
+}
+
+priv fn alone() -> bool needs { marrow.WorldRead } {
+    let ids: [u32; 2] = [0u32; 2]
+    marrow.WorldRead.player_list(mut ids) <= 1u32
+}
+
+// The news of the engine: what was hit teaches, and what was refused is given back.
+priv fn hear(mut s: Seat) needs { marrow.Core, marrow.Net } {
+    let news: Vec<marrow.News> = s.feel.news.clone()
+    let seen: u32 = s.seen
+    for n in news {
+        if n.number <= s.seen {
+            continue
+        }
+        seen = std.num.max<u32>(seen, n.number)
+        if n.kind == .Guarded {
+            for i in 0u64..s.casts.len() {
+                if s.casts[i].spell == .Ward && !s.casts[i].folded { s.casts[i].kept += n.amount }
+            }
+            teach(mut s, .Ward, 1.0f32 + 0.6f32 * n.amount)
+            tell_one(s.id, Word { why: .Kept, who: s.id, spell: .Ward, amount: n.amount, at: n.at, book: s.book.clone() })
+            if n.kills > 0u32 {
+                tell_all(s, Word { why: .Broke, who: s.id, spell: .Ward, book: s.book.clone() })
+            }
+            continue
+        }
+        for i in 0u64..s.paid.len() {
+            if n.id == 0u32 || s.paid[i].num != n.id {
+                continue
+            }
+            let p: Paid = s.paid[i]
+            if n.kind == .Hit {
+                s.paid[i].hit = true
+                teach(mut s, p.spell, 1.0f32 * n.hits.to_f32() + 0.05f32 * n.amount + 4.0f32 * n.kills.to_f32())
+                s.book.ink = std.f32.min(s.book.ink + 7.0f32 * std.num.min<u32>(n.kills, 8u32).to_f32(), ink_room(s.book))
+                tell_one(s.id, Word { why: .Hit, who: s.id, spell: p.spell, num: n.id, extra: n.kills, amount: n.amount, at: n.at, book: s.book.clone() })
+            } else if n.kind == .Refused {
+                note_no(mut s.hush, s.id, "the engine refused ${name_of(p.spell, false)}: ${why_not(refusal_id(n.refusal))}")
+                if p.hit || p.ink <= 0.0f32 { continue }
+                // Once, and not when a part of the spell did its work.
+                s.book.ink = std.f32.min(s.book.ink + p.ink, ink_room(s.book))
+                s.paid[i].ink = 0.0f32
+                note_change(mut s)
+                tell_one(s.id, Word { why: .No, who: s.id, spell: p.spell, num: n.id, extra: refusal_id(n.refusal), book: s.book.clone() })
+            }
+        }
+    }
+    s.seen = seen
+}
+
+/// Moves the deeds of all casts on, and empties what the pictures asked for.
+pub fn on_server_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(root) = roots(false) else { return }
+    outbox_empty(root.notes, 0u32)
+    match std.hot.try_box_claim<Keeper>(root.keep) {
+        .Claimed { value } => {
+            let k: Keeper = move value
+            if k.seats.len() > 0u64 {
+                k.beats += 1u32
+                if k.beats % 20u32 == 0u32 { let_go(mut k) }
+                let solo: bool = alone()
+                for i in 0u64..k.seats.len() {
+                    tick(mut k.seats[i], k.beats, root.out, solo)
+                }
+            }
+            let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+        }
+        _ => note_busy("the list of players"),
+    }
+}
+
+// Ends all spells of a player who died, left or went to another dimension. The engine has dropped
+// their acts too. What was paid stays paid: nothing that comes later gives it back. `dim` and `eye`
+// are where the spells were seen.
+priv fn end_all(mut s: Seat, dim: i32, eye: [f64; 3]) needs { marrow.Net, marrow.WorldRead } {
+    for i in 0u64..s.paid.len() { s.paid[i].ink = 0.0f32 }
+    hide(mut s, dim, eye)
+    if s.casts.len() == 0u64 {
+        return
+    }
+    s.casts.clear()
+    let raw: Vec<u8> = Word.pack(Word { why: .Cut, who: s.id, book: Book.empty() })
+    let (cx, cz) = chunk_of(eye)
+    let _: bool = marrow.Net.send_tracking(dim, cx, cz, marrow.channel_hash(TO_CLIENT), raw)
+    if marrow.WorldRead.player_pose(s.id) is .Some(_) {
+        let _: bool = marrow.Net.send_player(s.id, marrow.channel_hash(TO_CLIENT), raw)
+    }
+}
+
+/// Checks, one each second, for which a seat waits until its book can be saved.
+priv const AWAY_MAX: u32 = 60u32
+
+// Who left takes their book along.
+priv fn let_go(mut k: Keeper) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Save } {
+    let i: u64 = 0u64
+    while i < k.seats.len() {
+        let lost: bool = marrow.WorldRead.player_pose(k.seats[i].id) is .None
+        k.seats[i].away = if lost { k.seats[i].away + 1u32 } else { 0u32 }
+        // Once is not enough: a server that lags may lose sight of someone who is still here.
+        if k.seats[i].away >= 2u32 || k.seats[i].foreign {
+            let dim: i32 = k.seats[i].dim
+            let eye: [f64; 3] = k.seats[i].eye
+            end_all(mut k.seats[i], dim, eye)
+            if !keep(mut k.seats[i]) {
+                if k.seats[i].away < AWAY_MAX {
+                    i += 1u64
+                    continue
+                }
+                marrow.Core.log(marrow.LogLevel.Warn, "arcana: the book of player ${k.seats[i].id} could not be saved for a minute. What they learned last is lost")
+            }
+            if !lost { no_seat(k.seats[i].id, k.seats[i].session, .Lance, 0u32) }
+            let _: Result<Seat, std.NotFound> = try { k.seats.remove(i)? }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn tick(mut s: Seat, beats: u32, box: u64, solo: bool) needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    // Who cannot be found hears nothing, and their spells stand still until they are back or their seat is
+    // given up. A message to someone who has left is an error in the server's log.
+    if marrow.WorldRead.player_pose(s.id) is .None { return }
+    let busy: bool = s.casts.len() > 0u64 || s.shown
+    s.sign_room = std.f32.min(s.sign_room + SIGN_FLOW, SIGN_ROOM)
+    if busy || (beats + s.id) % 5u32 == 0u32 {
+        let dim: i32 = s.dim
+        let eye: [f64; 3] = s.eye
+        if marrow.WorldRead.player_pose(s.id) is .Some((feet, _, _)) {
+            s.eye = [feet.x, feet.y + EYE, feet.z]
+            s.dim = marrow.WorldRead.player_dim(s.id)
+        }
+        let foes: Vec<([f64; 3], f32)> = Vec.new<([f64; 3], f32)>()
+        for c in s.casts {
+            if storm_place(c) is .Some(p) { foes.push(p) }
+        }
+        s.feel = feel_now(s.id, s.eye, s.dim, foes)
+        hear(mut s)
+        if busy && (s.feel.dead || s.dim != dim) { end_all(mut s, dim, eye) }
+    }
+    let room: f32 = ink_room(s.book)
+    if s.book.ink < room {
+        s.book.ink = std.f32.min(s.book.ink + TICK * ink_flow(s.feel.sky, s.feel.lamp, s.feel.day, s.feel.rain), room)
+        // The client counts along; it only needs to hear now and then.
+        if beats - s.told >= 100u32 { s.changed = true }
+    }
+    if s.casts.len() > 0u64 {
+        let casts: Vec<Cast> = std.mem.replace<Vec<Cast>>(mut s.casts, Vec.new<Cast>())
+        for i in 0u64..casts.len() {
+            let c: Cast = casts[i].clone()
+            let before: f32 = c.t
+            c.t = before + TICK
+            c.caster = s.eye
+            let had: u64 = c.spots.len()
+            let marked: bool = c.mark >= 0.0f32
+            provide { ForPlayer(box, solo, s.digs) } {
+                work(mut c, before, s.feel)
+                cast_sounds(c, before)
+            }
+            if c.spell == .Storm {
+                for j in had..c.spots.len() {
+                    tell_all(s, Word { why: .Bolt, who: s.id, spell: .Storm, num: c.id, amount: c.spots[j].t, at: c.spots[j].at, book: Book.empty() })
+                }
+            }
+            if c.spell == .Sky && !marked && c.mark >= 0.0f32 {
+                tell_all(s, Word { why: .Land, who: s.id, spell: .Sky, num: c.id, amount: c.t, at: c.to, book: Book.empty() })
+            }
+            if c.t < c.last { s.casts.push(move c) }
+        }
+        outbox_empty(box, s.id)
+    }
+    if s.changed && beats - s.told >= 10u32 {
+        s.changed = false
+        s.told = beats
+        tell_one(s.id, Word { why: .Book, who: s.id, book: s.book.clone() })
+    }
+    if s.unsaved > 0.0f32 {
+        s.unsaved += TICK
+        // When it does not work, it is tried again a second later.
+        if s.unsaved > 4.0f32 && !keep(mut s) { s.unsaved = 3.0f32 }
+    }
+}
+
+/// Writes all books down with the world.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    keep_all()
+}
+
+priv fn keep_all() needs { marrow.Core, marrow.Save } {
+    let .Some(root) = roots(false) else { return }
+    match std.hot.try_box_claim<Keeper>(root.keep) {
+        .Claimed { value } => {
+            let k: Keeper = move value
+            for i in 0u64..k.seats.len() { let _: bool = keep(mut k.seats[i]) }
+            let _: Option<Keeper> = std.hot.try_box_put<Keeper>(root.keep, move k)
+        }
+        _ => note_busy("the list of players"),
+    }
+}

@@ -1,0 +1,160 @@
+namespace arcana
+
+// The setting "reduce flashes", and the notice about bright light before the first rune on this computer.
+
+/// Seconds that the notice is there at least before the key for runes ends it.
+pub const NOTICE_READ: f32 = 4.0f32
+
+/// Seconds after which it steps aside for someone who does not answer. Then flashes are reduced until they do.
+pub const NOTICE_WAIT: f32 = 30.0f32
+
+/// The key that turns reduced flashes on while the notice is there. It is in the same place on every keyboard.
+priv const NOTICE_KEY: u32 = marrow.KEY_K
+
+/// Where the notice about bright light is.
+@derive(Copy)
+pub struct Notice {
+    /// Whether nobody has answered it on this computer yet.
+    pub pending: bool = false
+    /// Whether it is on the screen.
+    pub open: bool = false
+    /// Seconds that it was.
+    pub t: f32 = 0.0f32
+    /// Whether magic is shown although nobody answered: with reduced flashes, until this world is left.
+    pub waived: bool = false
+}
+
+/// Whether a word in the settings means yes, or `.None` when it is no word for yes or no.
+pub fn yes_or_no(word: str) -> Option<bool> {
+    let raw: [u8] = word
+    let from: u64 = 0u64
+    let to: u64 = raw.len()
+    while from < to && raw[from] <= ' ' { from += 1u64 }
+    while to > from && raw[to - 1u64] <= ' ' { to -= 1u64 }
+    for one in ["true", "1", "yes", "on"] {
+        if same_word(raw[from..to], one) { return .Some(true) }
+    }
+    for one in ["false", "0", "no", "off"] {
+        if same_word(raw[from..to], one) { return .Some(false) }
+    }
+    .None
+}
+
+// Large and small letters are the same.
+priv fn same_word(a: [u8], small: str) -> bool {
+    let b: [u8] = small
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let x: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        if x != b[i] { return false }
+    }
+    true
+}
+
+// Looks up the settings once, and puts them down where they are not there yet, so that they can be found.
+priv fn look_up(mut s: Live) needs { marrow.Core, marrow.Save } {
+    s.looked = true
+    s.notice.pending = !(yes_or_no(marrow.Save.cfg_get("notice_seen", "")) ?? false)
+    let word: str = marrow.Save.cfg_get("reduce_flashes", "")
+    if word.len() == 0u64 {
+        marrow.Save.cfg_set("about", "Set reduce_flashes to true for fewer and softer flashes, then start the game again. This lowers the risk for people who are sensitive to flashing light, but cannot rule it out.")
+        marrow.Save.cfg_set("reduce_flashes", "false")
+    }
+    if yes_or_no(word) is .Some(on) {
+        s.calm = on
+    } else if word.len() > 0u64 {
+        // Someone wanted something. The careful side is the right one to be wrong on.
+        s.calm = true
+        marrow.Core.log(marrow.LogLevel.Warn, "arcana: reduce_flashes in config/arcana.bcfg is neither true nor false, so it counts as true")
+    }
+    let state: str = if s.calm { "on" } else { "off" }
+    marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are ${state} (reduce_flashes in config/arcana.bcfg)")
+}
+
+priv fn is_dark(n: Notice) -> bool { n.pending && !n.waived }
+
+// Shows the notice before any magic does, and hears the answer. Gives back whether the key for runes counts.
+priv fn warn(mut s: Live, down: bool, screen: bool, dt: f32) -> bool needs { marrow.Core, marrow.Input, marrow.Save } {
+    let fresh: bool = down && !s.was_down
+    let hidden: bool = marrow.Core.cfg_get_str("hud.hidden", "0") == "1"
+    if s.notice.open {
+        // Time and answers only count while it can be read.
+        let seen: bool = !screen && !hidden
+        if seen { s.notice.t += dt }
+        let calmer: bool = seen && marrow.Input.key_just_pressed(NOTICE_KEY)
+        if calmer || (seen && fresh && s.notice.t >= NOTICE_READ) {
+            s.notice = Notice {}
+            // Reduced flashes that only stood in for an answer end with it.
+            s.calm = calmer || (yes_or_no(marrow.Save.cfg_get("reduce_flashes", "")) ?? true)
+            marrow.Save.cfg_set("notice_seen", "true")
+            if calmer {
+                marrow.Save.cfg_set("reduce_flashes", "true")
+                marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are on (chosen in the notice)")
+                s.said = "Reduced flashes are on. Hold R to draw a rune."
+                s.said_rgb = 0xF2E9_D8u32
+                s.said_t = 0.0f32
+            }
+            // The key that ends it also draws.
+            return down && !calmer
+        }
+        if s.notice.t >= NOTICE_WAIT || (hidden && fresh) { step_aside(mut s) }
+    } else if hidden {
+        // Nothing can be written now. It comes as soon as it can.
+        if fresh || s.casts.len() > 0u64 || s.others.len() > 0u64 { step_aside(mut s) }
+    } else if fresh || (!s.notice.waived && (s.casts.len() > 0u64 || s.others.len() > 0u64)) {
+        s.notice.open = true
+        s.notice.t = 0.0f32
+    }
+    down && s.notice.waived && !s.notice.open
+}
+
+priv fn step_aside(mut s: Live) {
+    s.notice.open = false
+    s.notice.waived = true
+    s.calm = true
+}
+
+priv const NOTICE_LINES: [str; 5] = [
+    "Arcana's spells make bright, flashing light.",
+    "Press K for fewer and softer flashes.",
+    "This lowers the risk for sensitive people, but can't rule it out.",
+    "To change it later: reduce_flashes in config/arcana.bcfg",
+    "Press R to go on.",
+]
+
+priv fn write_notice(n: Notice) needs { marrow.Ui } {
+    let (wide, tall) = marrow.Ui.viewport()
+    let on: f32 = part(n.t, 0.0f32, 0.3f32)
+    let long: f32 = 0.0f32
+    for text in NOTICE_LINES { long = std.f32.max(long, marrow.Ui.measure_text(text, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)) }
+    // Twice as large where the screen has much room, which is where the text of the game is tiny.
+    let big: f32 = if wide >= 900.0f32 && tall >= 500.0f32 { 2.0f32 } else { 1.0f32 }
+    let w: f32 = std.f32.ceil(long * big) + 16.0f32 * big
+    let h: f32 = 85.0f32 * big
+    let x: f32 = std.f32.floor((wide - w) * 0.5f32)
+    // It ends above the crosshair.
+    let y: f32 = std.f32.max(std.f32.floor(tall * 0.5f32) - 12.0f32 - h, 0.0f32)
+    // Without the dark behind it nobody could read it before snow or a bright sky.
+    marrow.Ui.surface(marrow.rect(x, y, w, h), marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: (192.0f32 * on).to_u32()
+        rgba1: 0u32
+        radius_px: 0u8
+        border_half_px: 0u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: 0u8
+    })
+    let k: u32 = 0u32
+    for text in NOTICE_LINES {
+        // The way on comes when there was time to read.
+        let mine: u32 = (255.0f32 * (if k == 4u32 { part(n.t, NOTICE_READ, NOTICE_READ + 0.4f32) } else { on })).to_u32()
+        if mine > 8u32 {
+            let own: f32 = marrow.Ui.measure_text(text, 0u8, big, marrow.GLYPH_FLAG_SHADOW)
+            let rgb: u32 = if k == 1u32 || k == 4u32 { 0xFFD9_7Au32 } else { 0xFFFF_FFu32 }
+            let down: f32 = 6.0f32 + 14.0f32 * k.to_f32() + (if k == 4u32 { 8.0f32 } else { 0.0f32 })
+            marrow.Ui.glyph_run("arcana.notice.${k}", text, std.f32.floor((wide - own) * 0.5f32), y + down * big, 0u8, big, (rgb << 8u32) | mine, marrow.GLYPH_FLAG_SHADOW)
+        }
+        k += 1u32
+    }
+}

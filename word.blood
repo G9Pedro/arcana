@@ -1,0 +1,248 @@
+namespace arcana
+
+// What the server says. A `Word` is one piece of news for a client, and a `Show` is a whole cast of
+// someone else, with all that is needed to draw it just as its caster sees it.
+
+/// Channel of what clients ask: a greeting or an `Ask`.
+pub const TO_SERVER: str = "arcana:ask"
+
+/// Channel of `Word`.
+pub const TO_CLIENT: str = "arcana:word"
+
+/// Channel of `Show`.
+pub const TO_OTHERS: str = "arcana:show"
+
+/// Bytes of a packed `Word`.
+pub const WORD_BYTES: u64 = 120u64
+
+/// Bytes of a packed `Show`.
+pub const SHOW_BYTES: u64 = 48u64 + ASK_BYTES
+
+priv const WORD_VERSION: u32 = 1u32
+
+/// What a word is about.
+@derive(Copy, Eq)
+pub enum Why {
+    /// The server knows Arcana. `who` is the player who hears it, and `num` the session it greeted with.
+    Here,
+    /// Only the book.
+    Book,
+    /// The cast `num` does not happen; `extra` says why, see `reason_of`.
+    No,
+    /// A rune was learned or rose: `extra` is its rank now.
+    Rose,
+    /// A rune waits for its gift.
+    Ripe,
+    /// The spell hit; `extra` of them died at `at`.
+    Hit,
+    /// The ward kept `amount` of damage off.
+    Kept,
+    /// The ward of `who` broke.
+    Broke,
+    /// The cast `num` of `who` struck at `at`, `amount` seconds after it left.
+    Bolt,
+    /// The cast `num` of `who` came down at `at`.
+    Land,
+    /// All casts of `who` are cut off: they died, left, or went to another dimension.
+    Cut,
+    /// The cast `extra` was not done, because the server does not know the session `num`. Greet again.
+    Lost,
+}
+
+priv const WHYS: [Why; 12] = [.Here, .Book, .No, .Rose, .Ripe, .Hit, .Kept, .Broke, .Bolt, .Land, .Cut, .Lost]
+
+/// One piece of news from the server.
+pub struct Word {
+    /// What it is about.
+    pub why: Why
+    /// Whose cast it is, or who hears it.
+    pub who: u32 = 0u32
+    /// The spell.
+    pub spell: Spell = .Lance
+    /// Number of the cast.
+    pub num: u32 = 0u32
+    /// See `why`.
+    pub extra: u32 = 0u32
+    /// See `why`.
+    pub amount: f32 = 0.0f32
+    /// A place.
+    pub at: [f64; 3] = [0.0f64; 3]
+    /// The book of the one who hears it. Empty in what goes to others.
+    pub book: Book
+}
+
+pub fn spell_of(id: u32) -> Option<Spell> {
+    for spell in SPELLS {
+        if page(spell).to_u32() == id {
+            return .Some(spell)
+        }
+    }
+    .None
+}
+
+/// The word as bytes.
+pub fn Word.pack(m: Word) -> Vec<u8> {
+    let id: u32 = 0u32
+    for i in 0u32..12u32 {
+        if WHYS[i.to_u64()] == m.why { id = i }
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(WORD_BYTES)
+    w.push_u32_le(WORD_VERSION | (id << 16u32))
+    w.push_u32_le(m.who)
+    w.push_u32_le(page(m.spell).to_u32())
+    w.push_u32_le(m.num)
+    w.push_u32_le(m.extra)
+    w.push_f32_le(m.amount)
+    for i in 0u64..3u64 { w.push_f64_le(m.at[i]) }
+    w.push_bytes(Book.pack(m.book))
+    w.into_vec()
+}
+
+/// Reads a word, or `.None` when it is broken.
+pub fn Word.unpack(raw: [u8]) -> Option<Word> {
+    if raw.len() != WORD_BYTES || wire.get_u32_le(raw, 0u64) & 0xFFFFu32 != WORD_VERSION {
+        return .None
+    }
+    let id: u32 = wire.get_u32_le(raw, 0u64) >> 16u32
+    let .Some(spell) = spell_of(wire.get_u32_le(raw, 8u64)) else { return .None }
+    let .Some(book) = Book.unpack(raw[48u64..WORD_BYTES]) else { return .None }
+    if id >= 12u32 {
+        return .None
+    }
+    let m: Word = Word {
+        why: WHYS[id.to_u64()], who: wire.get_u32_le(raw, 4u64), spell, num: wire.get_u32_le(raw, 12u64)
+        extra: wire.get_u32_le(raw, 16u64), amount: wire.get_f32_le(raw, 20u64), book: move book
+    }
+    let ok: bool = std.f32.is_finite(m.amount)
+    for i in 0u64..3u64 {
+        m.at[i] = wire.get_f64_le(raw, 24u64 + i * 8u64)
+        ok = ok && std.f64.is_finite(m.at[i])
+    }
+    if ok { .Some(move m) } else { .None }
+}
+
+/// A cast of someone, as the server let it happen.
+pub struct Show {
+    /// Who cast it.
+    pub who: u32
+    /// The dimension.
+    pub dim: i32
+    /// How hard it hits.
+    pub power: f32
+    /// Where the eye of the caster was.
+    pub eye: [f64; 3]
+    /// What was asked for, with the stage and the goal that the server gave it.
+    pub ask: Ask
+}
+
+/// The show as bytes.
+pub fn Show.pack(s: Show) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(SHOW_BYTES)
+    w.push_u32_le(WORD_VERSION)
+    w.push_u32_le(s.who)
+    w.push_i32_le(s.dim)
+    w.push_f32_le(s.power)
+    for i in 0u64..3u64 { w.push_f64_le(s.eye[i]) }
+    w.push_u64_le(0u64)
+    w.push_bytes(Ask.pack(s.ask))
+    w.into_vec()
+}
+
+/// Reads a show, or `.None` when it is broken.
+pub fn Show.unpack(raw: [u8]) -> Option<Show> {
+    if raw.len() != SHOW_BYTES || wire.get_u32_le(raw, 0u64) != WORD_VERSION {
+        return .None
+    }
+    let .Some(ask) = Ask.unpack(raw[48u64..SHOW_BYTES]) else { return .None }
+    let s: Show = Show {
+        who: wire.get_u32_le(raw, 4u64), dim: wire.get_i32_le(raw, 8u64), power: wire.get_f32_le(raw, 12u64)
+        eye: [wire.get_f64_le(raw, 16u64), wire.get_f64_le(raw, 24u64), wire.get_f64_le(raw, 32u64)], ask: move ask
+    }
+    if !std.f32.is_finite(s.power) || !std.f64.is_finite(s.eye[0u64]) || !std.f64.is_finite(s.eye[1u64]) || !std.f64.is_finite(s.eye[2u64]) {
+        return .None
+    }
+    .Some(move s)
+}
+
+/// Number of a reason in `Word.extra`: the server's own first, then the engine's.
+pub fn reason_id(n: No) -> u32 {
+    match n {
+        .Dead => 0u32,
+        .Unknown => 1u32,
+        .TooSoon => 2u32,
+        .Dry => 3u32,
+        .TooFar => 4u32,
+    }
+}
+
+/// The same for an act that the engine refused.
+pub fn refusal_id(r: marrow.Refusal) -> u32 {
+    match r {
+        .Protected => 5u32,
+        .Busy => 6u32,
+        .NoRoom => 7u32,
+        .TooFar => 4u32,
+        .Dead => 0u32,
+        _ => 8u32,
+    }
+}
+
+/// The world could not take the spell right now.
+pub const NO_BUSY: u32 = 6u32
+
+/// The `amount` of a `.Lost` that brings no book: the server cannot read it right now.
+pub const KEEP_YOURS: f32 = -1.0f32
+
+/// The same for the log, where every reason has words.
+pub fn why_not(id: u32) -> str {
+    match id {
+        0u32 => "dead",
+        1u32 => "rune not known",
+        2u32 => "too soon",
+        3u32 => "too little ink",
+        4u32 => "too far",
+        5u32 => "protected",
+        6u32 => "busy",
+        7u32 => "no room",
+        _ => "other",
+    }
+}
+
+/// What the player reads. Short, and nothing at all where it would only be noise.
+pub fn reason_of(id: u32) -> str {
+    match id {
+        1u32 => "The ink does not know this rune yet.",
+        3u32 => "Too little light left. Stand in the sun, or by a fire.",
+        4u32 => "Too far. The light comes back to you.",
+        5u32 => "This ground is protected. The light comes back to you.",
+        6u32 => "The world is still busy with the last one. The light comes back to you.",
+        7u32 => "No room there. The light comes back to you.",
+        _ => "",
+    }
+}
+
+test "words and shows come through whole, and broken ones do not" {
+    let b: Book = Book.empty()
+    b.rank[2u64] = 3u32
+    for why in WHYS {
+        let raw: Vec<u8> = Word.pack(Word { why, who: 9u32, spell: .Dawn, num: 4u32, extra: 2u32, amount: 1.5f32, at: [1.0, -2.0, 3.0], book: b.clone() })
+        assert raw.len() == WORD_BYTES
+        let .Some(m) = Word.unpack(raw) else {
+            assert false
+            return
+        }
+        assert m.why == why && m.who == 9u32 && m.spell == .Dawn && m.num == 4u32 && m.extra == 2u32 && m.amount == 1.5f32 && m.at[1u64] == -2.0 && m.book.rank[2u64] == 3u32
+        assert Word.unpack(raw.view_of()[0u64..WORD_BYTES - 1u64]) is .None
+        wire.put_u32_le(mut raw.view_of_mut(), 20u64, std.f32.NAN.to_bits())
+        assert Word.unpack(raw) is .None
+    }
+    let raw: Vec<u8> = Show.pack(Show { who: 3u32, dim: -1i32, power: 1.2f32, eye: [0.5, 70.0, 0.5], ask: an_ask() })
+    assert raw.len() == SHOW_BYTES
+    let .Some(s) = Show.unpack(raw) else {
+        assert false
+        return
+    }
+    assert s.who == 3u32 && s.dim == -1i32 && s.power == 1.2f32 && s.eye[1u64] == 70.0 && s.ask.spell == .Storm && s.ask.number == 5u32
+    wire.put_u32_le(mut raw.view_of_mut(), 48u64, 99u32)
+    assert Show.unpack(raw) is .None
+}
