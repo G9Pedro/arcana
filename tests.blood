@@ -331,7 +331,11 @@ test "holding R draws, letting go casts, and the magic ends" {
 // A computer on which the notice about bright light was answered.
 priv fn a_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.config.insert("notice_seen", "true") })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { 
+        s.config.insert("notice_seen", "true")
+        // Most tests watch without a server of their own, and want to see everything.
+        s.config.insert("full_flashes", "true")
+    })
     sim
 }
 

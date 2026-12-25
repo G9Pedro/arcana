@@ -2,7 +2,7 @@
 
 Draw a rune in the air with your eyes, and it becomes a spell. A mod for [Marrow](https://github.com/MarrowMC/marrow), written in Blood, for Minecraft 26.4.1.
 
-This is version 0.0.1, an early one. It is not an official Marrow mod.
+This is version 0.0.2, an early one. It is not an official Marrow mod.
 
 > **Warning: bright, flashing light.** The spells make bright and fast light effects. If you or someone who watches is sensitive to flashing light, turn on `reduce_flashes` before you play, or don't use this mod. The option lowers the risk, but it can't rule it out.
 
@@ -49,22 +49,34 @@ Before your first rune, Arcana shows a short notice about bright light. Press `K
 
 To change it later, set `reduce_flashes=true` or `reduce_flashes=false` in `config/arcana.bcfg` and start the game again. Arcana creates the file when you first enter a world. `1`, `yes` and `on` work too, and the log says whether the option is on.
 
+**On a server,** all of this needs Arcana 0.0.2 there too. The settings can be other ones than at home, and the server can send its own. Those never answer for you. If you chose reduced flashes, they stay reduced on servers with Arcana 0.0.2 until you press `J` there. If you chose full flashes, Arcana may ask you again on a server. If Arcana can't find your own answer there, it shows the notice again and keeps flashes reduced until you press `J`. That answer may count for that server only, or also at home and on other servers.
+
+If a server sends you its mods, Arcana can't see your answer from home. The last answer you gave on that server counts there.
+
 With the option on, light rises slowly, seals don't pulse, and the camera doesn't shake. Several spells at once, other mods and shader looks can still flash.
 
 ## Multiplayer
 
+**On a server that still has 0.0.1, flashes can be full, even if you chose reduced flashes at home.** The server's version is the one that runs there, so your own update doesn't help. If flashing light is a risk for you, don't play on a server before it has 0.0.2.
+
+Use the same Marrow version as the server, best 0.3.9 for everyone. With different versions you usually can't join.
+
+**Update the server and all players to Arcana 0.0.2, the server first.** The fix only protects players when the server has it too.
+
 Arcana belongs on the server and on each player's game. The server decides what a spell does, and others see your seal while you draw it. On a server without Arcana your spells are only light: they hurt nobody and break nothing, and a short line tells you so.
+
+**Still on Marrow 0.3.7?** If Arcana is the server's only mod, only players with the same version of Arcana can join. If the server also has a mod with blocks or items, others can join too and play the server's version. If that is 0.0.1, flashes can be full, even for someone who chose reduced flashes at home. Arcana can also be missing in singleplayer after you leave a server that sends its mods, or after joining fails, if it's your only mod. Restart the game and it is back, with your settings.
 
 ## State
 
-- An early version. It works in singleplayer and on dedicated servers. It has not been tested yet with several players on Marrow 0.3.7.
+- An early version. It works in singleplayer and on dedicated servers. It has not been tested yet with several players at once.
 - Tested in the game only on Windows.
-- It needs Marrow 0.3.7 or newer. A pack that is still on an older Marrow has to be switched to 0.3.7 first.
+- It needs Marrow 0.3.7 or newer. A pack that is still on an older Marrow has to be switched to a newer one first.
 - On a server, Blink can leave a `moved too quickly` line in the log. You still arrive where you aimed.
 
 ## Build and test
 
-You need a Marrow 0.3.7 checkout next to this one, and its `marrow` command on your path.
+You need a checkout of Marrow, 0.3.7 or newer, next to this one, and its `marrow` command on your path.
 
 ```sh
 marrow test . --sdk ../marrow

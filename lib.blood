@@ -79,6 +79,19 @@ priv struct Live {
     // The setting "reduce flashes", whether it was looked up, and how much light there is while it is on.
     pub calm: bool
     pub looked: bool
+    // Whether they were chosen since the game started, whether nobody chose for this world yet, whether the world ticks
+    // here, and seconds without that.
+    pub fewer: bool
+    pub unsure: bool
+    // Whether full ones were chosen here before, and fewer ones since.
+    pub doubt: bool
+    pub home: bool
+    pub away: f32
+    // Which world and which dimension this is, counted by Marrow, and whether it is that of a server.
+    pub epoch: u64
+    pub part_epoch: u64
+    pub abroad: bool
+    pub noted: bool
     pub lit: f32
     pub notice: Notice
     // The shapes and the skin of what is solid, and pictures since they were asked for.
@@ -145,6 +158,15 @@ pub fn Live.new() -> Live {
         outbox: outbox_open()
         calm: false
         looked: false
+        fewer: false
+        unsure: false
+        doubt: false
+        home: false
+        away: 0.0f32
+        epoch: 0u64
+        part_epoch: 0u64
+        abroad: false
+        noted: false
         lit: 0.0f32
         notice: Notice {}
         tools: Tools.none()
@@ -1191,7 +1213,9 @@ priv fn cast(mut s: Live, mut r: Rune, e: Eye, spell: Spell) needs { marrow.Worl
 }
 
 priv fn step(mut s: Live, dt: f32) needs { marrow.Core, marrow.Input, marrow.Gpu, marrow.Ui, marrow.WorldRead, marrow.Net, Hand, marrow.Save } {
+    see_move(mut s)
     if !s.looked { look_up(mut s) }
+    weigh(mut s, dt)
     greet_server(mut s, dt)
     for i in 0u64..7u64 { s.rested[i] += dt }
     let e: Eye = eye()
@@ -1683,7 +1707,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui } {
                 }
             }
             if s.notice.open {
-                write_notice(s.notice)
+                write_notice(s.notice, s.home)
             } else if s.said_t < SAID_FOR && s.said.len() > 0u64 {
                 let (wide, tall) = marrow.Ui.viewport()
                 let long: f32 = marrow.Ui.measure_text(s.said, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
@@ -1711,9 +1735,43 @@ priv fn paused(mut s: Live, dt: f32) -> bool needs { marrow.Ui } {
     host && s.still > 0.12f32 && marrow.Ui.gui_screen_open()
 }
 
-/// Another world has another book.
+/// When the game starts, the settings are those from home. Fewer flashes chosen there go along to every server that does
+/// not have the mods taken out and in again.
+pub fn on_init() needs { marrow.Core, marrow.Save } { if wants_fewer() { carry_fewer() } }
+
+/// Another world has another book. Only the choice of fewer flashes goes along.
 pub fn on_world_load() needs { marrow.Core } {
+    let fewer: bool = chose_fewer()
     forget()
+    if fewer { carry_fewer() }
+}
+
+priv fn carry_fewer() needs { marrow.Core } {
+    let .Some(r) = roots(true) else { return }
+    if std.hot.try_box_claim<Live>(r.live) is .Claimed { value } {
+        let s: Live = move value
+        s.fewer = true
+        let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+    }
+}
+
+// Whether fewer flashes were chosen since the game started.
+priv fn chose_fewer() -> bool needs { marrow.Core } {
+    let .Some(r) = roots(false) else { return false }
+    for _ in 0u32..4096u32 {
+        match std.hot.try_box_claim<Live>(r.live) {
+            .Claimed { value } => {
+                let s: Live = move value
+                let fewer: bool = s.fewer
+                let _: Option<Live> = std.hot.try_box_put<Live>(r.live, move s)
+                return fewer
+            }
+            .Busy => {}
+            .Invalid => { return false }
+        }
+    }
+    // It cannot be told, so the careful side.
+    true
 }
 
 /// Lets everything go when the mod is unloaded, with the books written down first.

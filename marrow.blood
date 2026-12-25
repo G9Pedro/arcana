@@ -1,11 +1,11 @@
 Mod {
     id: "arcana"
     name: "Arcana"
-    version: "0.0.1"
+    version: "0.0.2"
     side: .Both
     sdk: "^0.3.7"
     mc: ["26.4.1"]
     caps: [.Render, .Input, .Hud, .WorldRead, .WorldWrite, .Save, .Audio, .Net]
-    hooks: [.Shutdown, .ServerTick, .WorldLoad, .WorldSave, .NetC2s, .NetS2c, .WorldRenderInstanced, .Hud2d]
+    hooks: [.Init, .Shutdown, .ServerTick, .WorldLoad, .WorldSave, .NetC2s, .NetS2c, .WorldRenderInstanced, .Hud2d]
     deps: []
 }

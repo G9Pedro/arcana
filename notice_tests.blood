@@ -48,7 +48,23 @@ priv fn lines_on(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
 priv fn new_computer() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = a_world(marrow.GAME_MODE_CREATIVE, 0u32)
     set_to(sim, "notice_seen", "")
+    set_to(sim, "full_flashes", "")
+    ticks_here(sim)
     sim
+}
+
+// The world is one's own.
+priv fn ticks_here(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(sim) } {
+        let _: Option<Root> = roots(true)
+        on_server_tick()
+    }
+}
+
+// The same player on a server that has settings of its own: nothing is there yet.
+priv fn goes_to(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    for key in ["about", "notice_seen", "reduce_flashes", "fewer_flashes", "full_flashes", "home"] { set_to(sim, key, "") }
+    provide { marrow.SimHost(sim) } { on_world_load() }
 }
 
 test "the first start writes the setting down, and never over one that is there" {
@@ -81,6 +97,7 @@ test "the notice comes before the first light, stays until it was read, and neve
     let _: u32 = watch(sim, 60u32)
     // Another world.
     provide { marrow.SimHost(sim) } { on_world_load() }
+    ticks_here(sim)
     let _: u32 = watch(sim, 2u32)
     assert press(sim, marrow.KEY_R) > 0u32
     close(sim)
@@ -116,6 +133,7 @@ test "K in the notice turns reduced flashes on and writes it down" {
     assert is_calm(sim) && setting(sim, "reduce_flashes") == "true" && setting(sim, "notice_seen") == "true"
     assert press(sim, marrow.KEY_R) > 0u32
     provide { marrow.SimHost(sim) } { on_world_load() }
+    ticks_here(sim)
     let _: u32 = watch(sim, 1u32)
     assert is_calm(sim)
     close(sim)
@@ -173,6 +191,7 @@ test "the time to read stands still while the HUD is hidden" {
 }
 
 test "the notice has dark behind every line, on the screen and above the crosshair, at any size" {
+    for home in [true, false] {
     // The letters here are wider than those of the game, so its smallest screen, 320 wide, cannot be tested here.
     for (wide, tall) in [(427i32, 240i32), (640i32, 360i32), (960i32, 540i32), (1280i32, 720i32), (3840i32, 2160i32)] {
         let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
@@ -180,11 +199,12 @@ test "the notice has dark behind every line, on the screen and above the crossha
             s.viewport_w = wide
             s.viewport_h = tall
         })
+        if !home { close(sim) }
         let _: u32 = watch(sim, 2u32)
         let _: u32 = press(sim, marrow.KEY_R)
         let _: u32 = watch(sim, 120u32)
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.surfaces.clear() })
-        assert lines_on(sim) == 5u64
+        assert lines_on(sim) == (if home { 5u64 } else { 6u64 })
         let fits: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
             if s.surfaces.len() != 1u64 { return false }
             let r: marrow.Rect = s.surfaces[0u64].1
@@ -200,6 +220,7 @@ test "the notice has dark behind every line, on the screen and above the crossha
         assert fits
         close(sim)
         marrow.sim_close(move sim)
+    }
     }
 }
 
@@ -240,4 +261,450 @@ test "all light together rises slowly, however many lamps there are, and may go 
     }
     let none: Vec<marrow.Light> = Vec.new<marrow.Light>()
     assert rise_slowly(mut none, eye, was, 0.02f32) == 0.0f32
+}
+
+test "reduced flashes go along to a server that says nothing, and are written down there" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    set_to(sim, "reduce_flashes", "true")
+    set_to(sim, "notice_seen", "true")
+    let _: u32 = watch(sim, 2u32)
+    goes_to(sim)
+    assert press(sim, marrow.KEY_R) > 0u32 && is_calm(sim) && lines_on(sim) == 0u64
+    assert setting(sim, "reduce_flashes") == "true" && setting(sim, "notice_seen") == "true"
+    // To the next one, which was pressed through with the first Arcana.
+    goes_to(sim)
+    set_to(sim, "reduce_flashes", "false")
+    set_to(sim, "notice_seen", "true")
+    let _: u32 = watch(sim, 60u32)
+    assert is_calm(sim) && setting(sim, "reduce_flashes") == "false"
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "on a server that sent the mod only J brings full flashes, and it is asked once" {
+    for key in [marrow.KEY_R, NOTICE_KEY, FULL_KEY] {
+        // The game took the mod out and in again, so nothing is known from before.
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+        close(sim)
+        goes_to(sim)
+        let _: u32 = watch(sim, 2u32)
+        assert is_calm(sim) && press(sim, marrow.KEY_R) == 0u32 && watch(sim, 100u32) == 0u32 && lines_on(sim) == 6u64
+        let _: u32 = press(sim, key)
+        let full: bool = key == FULL_KEY
+        assert is_calm(sim) == !full && lines_on(sim) <= 1u64 && setting(sim, "notice_seen") == "true"
+        assert setting(sim, "reduce_flashes") == (if full { "false" } else { "true" })
+        // The next day.
+        close(sim)
+        assert watch(sim, 60u32) < 9999u32 && is_calm(sim) == !full && press(sim, marrow.KEY_R) > 0u32
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+}
+
+test "who pressed R through the notice of a server with the first Arcana is asked again, and sees nothing bright until then" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    close(sim)
+    set_to(sim, "reduce_flashes", "false")
+    set_to(sim, "notice_seen", "true")
+    for _ in 0u32..60u32 {
+        let _: u32 = watch(sim, 1u32)
+        assert is_calm(sim)
+    }
+    assert press(sim, marrow.KEY_R) == 0u32 && lines_on(sim) == 5u64
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "who waits on a server without an answer keeps reduced flashes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    close(sim)
+    let _: u32 = watch(sim, 2u32)
+    let _: u32 = press(sim, marrow.KEY_R)
+    let _: u32 = watch(sim, 640u32)
+    assert is_calm(sim) && press(sim, marrow.KEY_R) >= 0u32 && is_calm(sim)
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+// A server that sends its own settings: they come first, and nobody here can change them.
+priv layer Sent(calm: bool): marrow.Save needs { marrow.Save } {
+    fn save_blob(key: u64, data: [u8]) -> bool { marrow.Save.save_blob(key, data) }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 { marrow.Save.load_blob(key, mut out) }
+    fn mark_dirty() { marrow.Save.mark_dirty() }
+    fn cfg_get(key: str, fallback: str) -> str { if key == "notice_seen" || key == "home" || key == "full_flashes" { "true" } else if key == "reduce_flashes" { if calm { "true" } else { "false" } } else { marrow.Save.cfg_get(key, fallback) } }
+    fn cfg_set(key: str, val: str) { if key != "notice_seen" && key != "reduce_flashes" && key != "home" && key != "full_flashes" { marrow.Save.cfg_set(key, val) } }
+}
+
+test "the settings of a server never answer for the player" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let s: Live = Live.new()
+    provide { marrow.SimHost(sim) } {
+        provide { Sent(false) } { look_up(mut s) }
+        assert s.notice.pending && s.unsure
+        weigh(mut s, 0.05f32)
+        assert s.calm
+        // Fewer flashes are kept, though the server says something else.
+        provide { Sent(false) } { keep_fewer(mut s) }
+        let next: Live = Live.new()
+        provide { Sent(false) } { look_up(mut next) }
+        assert next.calm && next.fewer
+        let _: bool = std.hot.try_box_drop<Outbox>(next.outbox)
+        // A server may only make it softer.
+        let soft: Live = Live.new()
+        provide { Sent(true) } { look_up(mut soft) }
+        assert soft.calm
+        let _: bool = std.hot.try_box_drop<Outbox>(soft.outbox)
+    }
+    let _: bool = std.hot.try_box_drop<Outbox>(s.outbox)
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "at home J is no answer, and without the notice it is no key at all" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    let _: u32 = watch(sim, 2u32)
+    let _: u32 = press(sim, marrow.KEY_R)
+    let _: u32 = watch(sim, 100u32)
+    assert press(sim, FULL_KEY) == 0u32 && lines_on(sim) == 5u64 && setting(sim, "notice_seen") == "" && setting(sim, "full_flashes") == ""
+    close(sim)
+    goes_to(sim)
+    let _: u32 = watch(sim, 40u32)
+    assert lines_on(sim) == 0u64
+    let _: u32 = press(sim, FULL_KEY)
+    assert is_calm(sim) && setting(sim, "notice_seen") == "" && setting(sim, "full_flashes") == ""
+    // Too early to have read it.
+    let _: u32 = press(sim, marrow.KEY_R)
+    let _: u32 = watch(sim, 20u32)
+    let _: u32 = press(sim, FULL_KEY)
+    assert is_calm(sim) && setting(sim, "notice_seen") == ""
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+test "who answered at home is not asked again on a server where the settings from home count" {
+    for old in [false, true] {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+        let _: u32 = watch(sim, 2u32)
+        if old {
+            // The answer is from the first Arcana.
+            set_to(sim, "notice_seen", "true")
+            provide { marrow.SimHost(sim) } { on_world_load() }
+            ticks_here(sim)
+            let _: u32 = watch(sim, 2u32)
+        } else {
+            let _: u32 = press(sim, marrow.KEY_R)
+            let _: u32 = watch(sim, 100u32)
+            let _: u32 = press(sim, marrow.KEY_R)
+        }
+        assert setting(sim, "home") == "true" && !is_calm(sim)
+        // The same file, and no ticks here.
+        provide { marrow.SimHost(sim) } { on_world_load() }
+        let _: u32 = watch(sim, 60u32)
+        assert !is_calm(sim) && press(sim, marrow.KEY_R) > 0u32 && lines_on(sim) == 0u64
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+}
+
+// The game goes on, and only Marrow's own count says that this is another world. `own` is one's own.
+priv fn moves_to(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, epoch: u64, own: bool) { counts(sim, epoch, epoch, own) }
+
+// What Marrow counts: worlds, and dimensions with new lives.
+priv fn counts(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, epoch: u64, part_epoch: u64, own: bool) {
+    let id: marrow.WorldIdentity = marrow.world_identity_empty()
+    id.world_id = [7u8; 16]
+    id.world_epoch = epoch
+    id.dim_epoch = part_epoch
+    id.source = if own { marrow.WORLD_SOURCE_LOCAL } else { marrow.WORLD_SOURCE_REMOTE_MARROW }
+    id.confidence = marrow.WORLD_CONFIDENCE_AUTHORITATIVE
+    marrow.sim_set_world_identity(sim, id)
+}
+
+// Straight to a server with the same mods, where nothing is written down yet or what the server has.
+priv fn joins(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, epoch: u64, copied: bool) {
+    for key in ["about", "notice_seen", "reduce_flashes", "fewer_flashes", "full_flashes", "home"] { set_to(sim, key, "") }
+    if copied {
+        set_to(sim, "notice_seen", "true")
+        set_to(sim, "reduce_flashes", "false")
+    }
+    moves_to(sim, epoch, false)
+}
+
+test "straight from a world of one's own without an answer to a server, only J brings full flashes" {
+    for copied in [false, true] {
+        for key in [marrow.KEY_R, FULL_KEY] {
+            let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+            moves_to(sim, 1u64, true)
+            let _: u32 = watch(sim, 40u32)
+            joins(sim, 2u64, copied)
+            for _ in 0u32..60u32 {
+                let _: u32 = watch(sim, 1u32)
+                assert is_calm(sim)
+            }
+            assert press(sim, marrow.KEY_R) == 0u32 && watch(sim, 100u32) == 0u32 && lines_on(sim) == 6u64
+            let _: u32 = press(sim, key)
+            assert is_calm(sim) == (key == marrow.KEY_R)
+            close(sim)
+            marrow.sim_close(move sim)
+        }
+    }
+}
+
+test "full flashes on one server do not go along to the next, and reduced ones do" {
+    for full in [true, false] {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+        close(sim)
+        joins(sim, 1u64, false)
+        let _: u32 = watch(sim, 2u32)
+        let _: u32 = press(sim, marrow.KEY_R)
+        let _: u32 = watch(sim, 100u32)
+        let _: u32 = press(sim, if full { FULL_KEY } else { NOTICE_KEY })
+        assert is_calm(sim) == !full
+        joins(sim, 2u64, false)
+        let _: u32 = watch(sim, 60u32)
+        assert is_calm(sim)
+        // Who chose reduced flashes is not asked again.
+        let lights: u32 = press(sim, marrow.KEY_R)
+        assert (lights == 0u32) == full
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+}
+
+test "an answer that is written down counts again after every move, and is not asked for again" {
+    for (own, full) in [(false, true), (false, false), (true, true)] {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+        close(sim)
+        if own {
+            set_to(sim, "notice_seen", "true")
+            set_to(sim, "home", "true")
+            moves_to(sim, 1u64, true)
+            ticks_here(sim)
+        } else {
+            joins(sim, 1u64, false)
+            let _: u32 = watch(sim, 2u32)
+            let _: u32 = press(sim, marrow.KEY_R)
+            let _: u32 = watch(sim, 100u32)
+            let _: u32 = press(sim, if full { FULL_KEY } else { marrow.KEY_R })
+        }
+        let _: u32 = watch(sim, 60u32)
+        for epoch in 2u64..5u64 {
+            moves_to(sim, epoch, own)
+            for _ in 0u32..40u32 {
+                let _: u32 = watch(sim, 1u32)
+                assert is_calm(sim) == !full
+            }
+            assert press(sim, marrow.KEY_R) > 0u32 && lines_on(sim) == 0u64
+            let _: u32 = watch(sim, 60u32)
+        }
+        close(sim)
+        marrow.sim_close(move sim)
+    }
+}
+
+test "another dimension, a new life or a server that says who it is touch neither an answer nor an open notice" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    close(sim)
+    joins(sim, 1u64, false)
+    let _: u32 = watch(sim, 40u32)
+    assert press(sim, marrow.KEY_R) == 0u32 && lines_on(sim) == 5u64
+    // The server says who it is, then the Nether, then a new life.
+    for (epoch, part_epoch) in [(2u64, 1u64), (2u64, 2u64), (2u64, 3u64), (3u64, 3u64)] {
+        counts(sim, epoch, part_epoch, false)
+        for _ in 0u32..20u32 {
+            let _: u32 = watch(sim, 1u32)
+            assert is_calm(sim) && lines_on(sim) >= 5u64
+        }
+    }
+    // The time to read went on all along.
+    let _: u32 = watch(sim, 10u32)
+    assert lines_on(sim) == 6u64
+    let _: u32 = press(sim, FULL_KEY)
+    assert !is_calm(sim)
+    // Even where the answer could not be written down, it stays for this world.
+    for key in ["notice_seen", "reduce_flashes", "full_flashes"] { set_to(sim, key, "") }
+    for (epoch, part_epoch) in [(4u64, 3u64), (4u64, 4u64), (4u64, 5u64)] {
+        counts(sim, epoch, part_epoch, false)
+        for _ in 0u32..40u32 {
+            let _: u32 = watch(sim, 1u32)
+            assert !is_calm(sim)
+        }
+        assert press(sim, marrow.KEY_R) > 0u32
+        let _: u32 = watch(sim, 60u32)
+        assert lines_on(sim) == 0u64
+    }
+    close(sim)
+    marrow.sim_close(move sim)
+}
+
+// A server that sends what was copied from a game: the notice was seen, and `reduce_flashes` is `word`. Nobody here can
+// change these two. Without `word` nothing is sent.
+priv layer Copied(word: str): marrow.Save needs { marrow.Save } {
+    fn save_blob(key: u64, data: [u8]) -> bool { marrow.Save.save_blob(key, data) }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 { marrow.Save.load_blob(key, mut out) }
+    fn mark_dirty() { marrow.Save.mark_dirty() }
+    fn cfg_get(key: str, fallback: str) -> str {
+        if word.len() > 0u64 && key == "notice_seen" { return "true" }
+        if word.len() > 0u64 && key == "reduce_flashes" { return word.clone() }
+        marrow.Save.cfg_get(key, fallback)
+    }
+    fn cfg_set(key: str, val: str) {
+        if word.len() > 0u64 && (key == "notice_seen" || key == "reduce_flashes") { return }
+        marrow.Save.cfg_set(key, val)
+    }
+}
+
+// `n` pictures where a server sends `word`. Gives back the lights of the last one, and whether any was seen in full.
+priv fn watch_there(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, word: str, n: u32) -> (u32, bool) {
+    let lights: u32 = 0u32
+    let full: bool = false
+    for _ in 0u32..n {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dt = 0.05f32
+            s.monotonic_ns += 50_000_000u64
+            s.light_draws.clear()
+        })
+        lights = provide { marrow.SimHost(sim) } { provide { Copied(word) } { on_world_render_instanced() } }
+        full = full || (lights > 0u32 && !is_calm(sim))
+    }
+    (lights, full)
+}
+
+priv fn press_there(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, word: str, key: u32) -> bool {
+    marrow.sim_set_key(sim, key, true)
+    let (_, full) = watch_there(sim, word, 2u32)
+    marrow.sim_set_key(sim, key, false)
+    full
+}
+
+// Whether the key for runes brings the notice instead of a rune. It lets the rune go again.
+priv fn is_asked(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, word: str) -> bool {
+    let _: (u32, bool) = watch_there(sim, word, 30u32)
+    let _: bool = press_there(sim, word, marrow.KEY_R)
+    lines_on(sim) >= 4u64
+}
+
+// Which answer the file of this place holds: 1 full, 2 fewer, 0 none.
+priv fn answer_in(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
+    if setting(sim, "reduce_flashes") == "true" || setting(sim, "fewer_flashes") == "true" { return 2u32 }
+    if setting(sim, "full_flashes") == "true" || setting(sim, "home") == "true" { return 1u32 }
+    0u32
+}
+
+test "every answer that is saved, carried along, sent or given now: fewer flashes count until a newer answer" {
+    let cases: u32 = 0u32
+    // Where: 0 a world of one's own, 1 a server with the same mods, 2 one that has the mods taken out and in again.
+    for place in 0u32..3u32 {
+        // What the file there holds: 0 nothing, 1 full, 2 fewer, 3 and 4 nothing, but the server sends false or true.
+        for saved in 0u32..5u32 {
+            for carried in [false, true] {
+                for key in [0u32, FULL_KEY, NOTICE_KEY, marrow.KEY_R] {
+                    if place == 0u32 && saved > 2u32 { continue }
+                    // Nothing goes along where the mods are taken out.
+                    if place == 2u32 && carried { continue }
+                    cases += 1u32
+                    let word: str = if saved == 3u32 { "false" } else if saved == 4u32 { "true" } else { "" }
+                    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+                    close(sim)
+                    if carried {
+                        set_to(sim, "reduce_flashes", "true")
+                        set_to(sim, "notice_seen", "true")
+                    }
+                    moves_to(sim, 1u64, false)
+                    let _: u32 = watch(sim, 2u32)
+                    assert is_calm(sim)
+                    if place == 2u32 { close(sim) }
+                    joins(sim, 2u64, false)
+                    if saved == 1u32 {
+                        set_to(sim, "notice_seen", "true")
+                        set_to(sim, "reduce_flashes", "false")
+                        set_to(sim, if place == 0u32 { "home" } else { "full_flashes" }, "true")
+                    }
+                    if saved == 2u32 {
+                        set_to(sim, "notice_seen", "true")
+                        set_to(sim, "reduce_flashes", "true")
+                    }
+                    if place == 0u32 {
+                        moves_to(sim, 2u64, true)
+                        provide { marrow.SimHost(sim) } { on_world_load() }
+                        ticks_here(sim)
+                    }
+                    let none: bool = saved == 0u32 || saved > 2u32
+                    let asks: bool = if place == 0u32 { none && !carried } else { (none && !carried) || (saved == 1u32 && carried) }
+                    let full: bool = saved == 1u32 && !carried
+                    // Before anything is pressed.
+                    let (_, bright) = watch_there(sim, word, 30u32)
+                    assert bright == false
+                    assert is_calm(sim) == (!full && !(place == 0u32 && asks))
+                    assert is_asked(sim, word) == asks
+                    if asks && place > 0u32 { assert is_calm(sim) && answer_in(sim) == (if saved == 1u32 { 1u32 } else { 0u32 }) }
+                    // The answer.
+                    let (_, early) = watch_there(sim, word, 100u32)
+                    assert early == (full && early)
+                    if key != 0u32 { let _: bool = press_there(sim, word, key) }
+                    let wide: bool = if !asks { full } else if place == 0u32 { key == marrow.KEY_R } else { key == FULL_KEY }
+                    let open: bool = asks && (key == 0u32 || (place == 0u32 && key == FULL_KEY))
+                    if !open { assert is_calm(sim) == !wide }
+                    let kept: u32 = if open { if saved == 1u32 { 1u32 } else { 0u32 } } else if place == 0u32 && saved == 1u32 { 1u32 } else if wide { 1u32 } else { 2u32 }
+                    assert answer_in(sim) == kept
+                    if place > 0u32 {
+                        // The same server again, with the game going on and on the next day.
+                        for again in [false, true] {
+                            if again { close(sim) }
+                            moves_to(sim, if again { 5u64 } else { 4u64 }, false)
+                            let (_, shown) = watch_there(sim, word, 60u32)
+                            // Nobody answered, and on the next day nothing is known of what was carried along.
+                            let old: bool = open && again && saved == 1u32
+                            assert is_calm(sim) == !(wide || old) && (shown == false || wide || old)
+                            assert is_asked(sim, word) == (open && !old)
+                            let _: (u32, bool) = watch_there(sim, word, 60u32)
+                        }
+                        // Another server, where nobody answered yet.
+                        close(sim)
+                        moves_to(sim, 6u64, false)
+                        let _: (u32, bool) = watch_there(sim, word, 2u32)
+                        joins(sim, 7u64, false)
+                        let _: u32 = watch(sim, 60u32)
+                        assert is_calm(sim)
+                        assert is_asked(sim, "") == (wide || (open && true))
+                    }
+                    close(sim)
+                    marrow.sim_close(move sim)
+                }
+            }
+        }
+    }
+    assert cases == 24u32 + 40u32 + 20u32
+}
+
+test "fewer flashes chosen at home are known when the game starts, and beat full ones saved on a server" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = new_computer()
+    close(sim)
+    set_to(sim, "reduce_flashes", "true")
+    set_to(sim, "notice_seen", "true")
+    provide { marrow.SimHost(sim) } { on_init() }
+    joins(sim, 1u64, false)
+    set_to(sim, "full_flashes", "true")
+    let _: u32 = watch(sim, 60u32)
+    assert is_calm(sim) && press(sim, marrow.KEY_R) == 0u32 && lines_on(sim) >= 5u64 && setting(sim, "full_flashes") == "true"
+    let _: u32 = watch(sim, 100u32)
+    let _: u32 = press(sim, FULL_KEY)
+    assert !is_calm(sim)
+    // The next one, and this one again.
+    joins(sim, 2u64, false)
+    let _: u32 = watch(sim, 30u32)
+    assert is_calm(sim) && press(sim, marrow.KEY_R) == 0u32
+    joins(sim, 3u64, false)
+    set_to(sim, "full_flashes", "true")
+    let _: u32 = watch(sim, 30u32)
+    assert !is_calm(sim) && press(sim, marrow.KEY_R) > 0u32
+    close(sim)
+    // Full ones at home are nothing to carry along.
+    for key in ["reduce_flashes", "full_flashes"] { set_to(sim, key, "false") }
+    provide { marrow.SimHost(sim) } { on_init() }
+    joins(sim, 4u64, false)
+    let _: u32 = watch(sim, 30u32)
+    assert is_calm(sim) && press(sim, marrow.KEY_R) == 0u32
+    close(sim)
+    marrow.sim_close(move sim)
 }

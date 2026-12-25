@@ -11,6 +11,9 @@ pub const NOTICE_WAIT: f32 = 30.0f32
 /// The key that turns reduced flashes on while the notice is there. It is in the same place on every keyboard.
 priv const NOTICE_KEY: u32 = marrow.KEY_K
 
+/// The key for full flashes, which is only there on a server.
+priv const FULL_KEY: u32 = marrow.KEY_J
+
 /// Where the notice about bright light is.
 @derive(Copy)
 pub struct Notice {
@@ -51,24 +54,168 @@ priv fn same_word(a: [u8], small: str) -> bool {
     true
 }
 
+// Whether a word in the settings was put there on this computer. What a server sends comes first and cannot be changed, so
+// that shows whose it is. It must not answer for the player.
+priv fn is_own(key: str, word: str) -> bool needs { marrow.Save } {
+    if word.len() == 0u64 { return true }
+    marrow.Save.cfg_set(key, "?")
+    if marrow.Save.cfg_get(key, "") != "?" { return false }
+    marrow.Save.cfg_set(key, word)
+    true
+}
+
+// Whether the player here said yes to `key`.
+priv fn own_yes(key: str) -> bool needs { marrow.Save } {
+    let word: str = marrow.Save.cfg_get(key, "")
+    (yes_or_no(word) ?? false) && is_own(key, word)
+}
+
+// Whether the player here set `reduce_flashes` to yes, or to something that is no word for no.
+priv fn wants_fewer() -> bool needs { marrow.Save } {
+    let word: str = marrow.Save.cfg_get("reduce_flashes", "")
+    word.len() > 0u64 && (yes_or_no(word) ?? true) && is_own("reduce_flashes", word)
+}
+
+// Takes back an answer that a newer one replaces. What was never written down is not written now.
+priv fn take_back(key: str) needs { marrow.Save } {
+    if own_yes(key) { marrow.Save.cfg_set(key, "false") }
+}
+
+// Writes down that flashes are reduced, also where a server says something else.
+priv fn keep_fewer(mut s: Live) needs { marrow.Save } {
+    s.calm = true
+    s.fewer = true
+    s.unsure = false
+    s.doubt = false
+    marrow.Save.cfg_set("notice_seen", "true")
+    marrow.Save.cfg_set("reduce_flashes", "true")
+    if !wants_fewer() { marrow.Save.cfg_set("fewer_flashes", "true") }
+    take_back("full_flashes")
+}
+
+// Writes down that this server may show full flashes. The choice of fewer ones from before ends with it.
+priv fn keep_full(mut s: Live) needs { marrow.Save } {
+    s.calm = false
+    s.fewer = false
+    s.unsure = false
+    s.doubt = false
+    marrow.Save.cfg_set("notice_seen", "true")
+    marrow.Save.cfg_set("reduce_flashes", "false")
+    marrow.Save.cfg_set("full_flashes", "true")
+    take_back("fewer_flashes")
+}
+
+priv fn note_state(calm: bool) needs { marrow.Core } {
+    let state: str = if calm { "on" } else { "off" }
+    marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are ${state} (reduce_flashes in config/arcana.bcfg)")
+}
+
 // Looks up the settings once, and puts them down where they are not there yet, so that they can be found.
+// Every server may have settings of its own, and what it sends is no answer. Of two answers the one for fewer flashes
+// counts until the player says something newer.
 priv fn look_up(mut s: Live) needs { marrow.Core, marrow.Save } {
     s.looked = true
-    s.notice.pending = !(yes_or_no(marrow.Save.cfg_get("notice_seen", "")) ?? false)
     let word: str = marrow.Save.cfg_get("reduce_flashes", "")
+    let on: bool = word.len() > 0u64 && (yes_or_no(word) ?? true)
+    let own: bool = is_own("reduce_flashes", word)
+    let seen: bool = own_yes("notice_seen")
+    let there: bool = own_yes("full_flashes")
+    let fewer: bool = (own && on) || own_yes("fewer_flashes")
+    let full: bool = there || (own && !on && seen && own_yes("home"))
     if word.len() == 0u64 {
         marrow.Save.cfg_set("about", "Set reduce_flashes to true for fewer and softer flashes, then start the game again. This lowers the risk for people who are sensitive to flashing light, but cannot rule it out.")
         marrow.Save.cfg_set("reduce_flashes", "false")
-    }
-    if yes_or_no(word) is .Some(on) {
-        s.calm = on
-    } else if word.len() > 0u64 {
+    } else if yes_or_no(word) is .None {
         // Someone wanted something. The careful side is the right one to be wrong on.
-        s.calm = true
         marrow.Core.log(marrow.LogLevel.Warn, "arcana: reduce_flashes in config/arcana.bcfg is neither true nor false, so it counts as true")
     }
-    let state: str = if s.calm { "on" } else { "off" }
-    marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are ${state} (reduce_flashes in config/arcana.bcfg)")
+    if (fewer || s.fewer) && full {
+        s.calm = true
+        s.fewer = true
+        s.doubt = true
+        s.notice.pending = false
+        return
+    }
+    if fewer {
+        s.calm = true
+        s.fewer = true
+        s.notice.pending = !seen && !own_yes("fewer_flashes")
+    } else if s.fewer {
+        // Chosen before, in another world or on another server, since the game started.
+        s.calm = true
+        s.notice.pending = false
+        if word.len() == 0u64 || !seen { keep_fewer(mut s) }
+    } else if full {
+        s.calm = false
+        s.notice.pending = false
+    } else {
+        s.calm = on
+        s.unsure = true
+        s.notice.pending = !seen
+        return
+    }
+    note_state(s.calm)
+}
+
+// A server with the same mods is joined without any word to the mod, right from another world. Its settings may be other
+// ones, so everything is looked up again. Only the choice of fewer flashes goes along.
+priv fn see_move(mut s: Live) needs { marrow.WorldRead } {
+    let id: marrow.WorldIdentity = marrow.WorldRead.world_identity()
+    if id.source == marrow.WORLD_SOURCE_NONE || id.world_epoch == 0u64 { return }
+    s.abroad = id.source != marrow.WORLD_SOURCE_LOCAL
+    // Both counts go on when a world is joined. Another dimension or a new life only moves the second one, and a server
+    // that says a little later who it is only the first. Neither may touch an answer or a notice that is open.
+    let moved: bool = s.epoch != 0u64 && id.world_epoch != s.epoch && id.dim_epoch != s.part_epoch
+    s.epoch = id.world_epoch
+    s.part_epoch = id.dim_epoch
+    if !moved { return }
+    s.looked = false
+    s.calm = false
+    s.unsure = false
+    s.doubt = false
+    s.home = false
+    s.away = 0.0f32
+    s.noted = false
+    s.notice = Notice {}
+}
+
+/// Seconds after which a world that did not tick here belongs to a server.
+priv const HOME_KNOWN: f32 = 1.0f32
+
+// In a world of one's own no answer means full flashes, as it always did. On a server it does not: the settings there may
+// not be those from home, which cannot be read there.
+priv fn weigh(mut s: Live, dt: f32) needs { marrow.Core, marrow.Save } {
+    if s.ticks > 0u32 && !s.abroad { s.home = true }
+    if s.doubt {
+        // At home nobody is asked again: fewer flashes stay until the game ends, and the settings as they are.
+        if s.home { return }
+        s.away += dt
+        if s.away < HOME_KNOWN && !s.abroad { return }
+        s.doubt = false
+        s.notice.pending = true
+        marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are on (chosen after the full ones on this server)")
+        return
+    }
+    if !s.unsure { return }
+    s.calm = !s.home || s.notice.waived
+    if s.home {
+        if !s.noted { note_state(false) }
+        s.noted = true
+        if !s.notice.pending { answered_at_home(mut s) }
+        return
+    }
+    s.away += dt
+    if s.away < HOME_KNOWN { return }
+    s.notice.pending = true
+    if !s.noted { marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are on (nobody chose on this server yet)") }
+    s.noted = true
+}
+
+// These settings are the ones from home, and nobody has to be asked again where a server lets them count. A server with
+// settings of its own never has this in them, and what it sends does not count.
+priv fn answered_at_home(mut s: Live) needs { marrow.Save } {
+    s.unsure = false
+    marrow.Save.cfg_set("home", "true")
 }
 
 priv fn is_dark(n: Notice) -> bool { n.pending && !n.waived }
@@ -82,20 +229,28 @@ priv fn warn(mut s: Live, down: bool, screen: bool, dt: f32) -> bool needs { mar
         let seen: bool = !screen && !hidden
         if seen { s.notice.t += dt }
         let calmer: bool = seen && marrow.Input.key_just_pressed(NOTICE_KEY)
-        if calmer || (seen && fresh && s.notice.t >= NOTICE_READ) {
+        let full: bool = seen && !s.home && s.notice.t >= NOTICE_READ && marrow.Input.key_just_pressed(FULL_KEY)
+        if calmer || full || (seen && fresh && s.notice.t >= NOTICE_READ) {
             s.notice = Notice {}
-            // Reduced flashes that only stood in for an answer end with it.
-            s.calm = calmer || (yes_or_no(marrow.Save.cfg_get("reduce_flashes", "")) ?? true)
-            marrow.Save.cfg_set("notice_seen", "true")
-            if calmer {
-                marrow.Save.cfg_set("reduce_flashes", "true")
+            if calmer || (!s.home && !full) {
+                keep_fewer(mut s)
                 marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are on (chosen in the notice)")
-                s.said = "Reduced flashes are on. Hold R to draw a rune."
+            } else if full {
+                keep_full(mut s)
+                marrow.Core.log(marrow.LogLevel.Info, "arcana: reduced flashes are off on this server (chosen in the notice)")
+            } else {
+                // Reduced flashes that only stood in for an answer end with it.
+                s.calm = s.fewer || (yes_or_no(marrow.Save.cfg_get("reduce_flashes", "")) ?? true)
+                marrow.Save.cfg_set("notice_seen", "true")
+                answered_at_home(mut s)
+            }
+            if calmer || full {
+                s.said = if full { "Full flashes on this server. Hold R to draw a rune." } else { "Reduced flashes are on. Hold R to draw a rune." }
                 s.said_rgb = 0xF2E9_D8u32
                 s.said_t = 0.0f32
             }
             // The key that ends it also draws.
-            return down && !calmer
+            return down && !calmer && !full
         }
         if s.notice.t >= NOTICE_WAIT || (hidden && fresh) { step_aside(mut s) }
     } else if hidden {
@@ -122,15 +277,29 @@ priv const NOTICE_LINES: [str; 5] = [
     "Press R to go on.",
 ]
 
-priv fn write_notice(n: Notice) needs { marrow.Ui } {
+// On a server. What was chosen at home may not be there, and nothing here can write it down at home.
+priv const NOTICE_THERE: [str; 6] = [
+    "Arcana's spells make bright, flashing light.",
+    "Press J for full flashes, or they stay reduced here.",
+    "This lowers the risk for sensitive people, but can't rule it out.",
+    "Your choice may count for this server only.",
+    "To set it at home: reduce_flashes in config/arcana.bcfg",
+    "Press R to go on.",
+]
+
+priv fn write_notice(n: Notice, home: bool) needs { marrow.Ui } {
     let (wide, tall) = marrow.Ui.viewport()
     let on: f32 = part(n.t, 0.0f32, 0.3f32)
+    let lines: Vec<str> = Vec.new<str>()
+    if home { for text in NOTICE_LINES { lines.push(text.clone()) } } else { for text in NOTICE_THERE { lines.push(text.clone()) } }
+    // The way on is the last.
+    let last: u32 = lines.len().to_u32() - 1u32
     let long: f32 = 0.0f32
-    for text in NOTICE_LINES { long = std.f32.max(long, marrow.Ui.measure_text(text, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)) }
+    for text in lines { long = std.f32.max(long, marrow.Ui.measure_text(text, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)) }
     // Twice as large where the screen has much room, which is where the text of the game is tiny.
     let big: f32 = if wide >= 900.0f32 && tall >= 500.0f32 { 2.0f32 } else { 1.0f32 }
     let w: f32 = std.f32.ceil(long * big) + 16.0f32 * big
-    let h: f32 = 85.0f32 * big
+    let h: f32 = (29.0f32 + 14.0f32 * last.to_f32()) * big
     let x: f32 = std.f32.floor((wide - w) * 0.5f32)
     // It ends above the crosshair.
     let y: f32 = std.f32.max(std.f32.floor(tall * 0.5f32) - 12.0f32 - h, 0.0f32)
@@ -146,13 +315,13 @@ priv fn write_notice(n: Notice) needs { marrow.Ui } {
         flags: 0u8
     })
     let k: u32 = 0u32
-    for text in NOTICE_LINES {
+    for text in lines {
         // The way on comes when there was time to read.
-        let mine: u32 = (255.0f32 * (if k == 4u32 { part(n.t, NOTICE_READ, NOTICE_READ + 0.4f32) } else { on })).to_u32()
+        let mine: u32 = (255.0f32 * (if k == last { part(n.t, NOTICE_READ, NOTICE_READ + 0.4f32) } else { on })).to_u32()
         if mine > 8u32 {
             let own: f32 = marrow.Ui.measure_text(text, 0u8, big, marrow.GLYPH_FLAG_SHADOW)
-            let rgb: u32 = if k == 1u32 || k == 4u32 { 0xFFD9_7Au32 } else { 0xFFFF_FFu32 }
-            let down: f32 = 6.0f32 + 14.0f32 * k.to_f32() + (if k == 4u32 { 8.0f32 } else { 0.0f32 })
+            let rgb: u32 = if k == 1u32 || k == last { 0xFFD9_7Au32 } else { 0xFFFF_FFu32 }
+            let down: f32 = 6.0f32 + 14.0f32 * k.to_f32() + (if k == last { 8.0f32 } else { 0.0f32 })
             marrow.Ui.glyph_run("arcana.notice.${k}", text, std.f32.floor((wide - own) * 0.5f32), y + down * big, 0u8, big, (rgb << 8u32) | mine, marrow.GLYPH_FLAG_SHADOW)
         }
         k += 1u32
